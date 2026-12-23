@@ -145,6 +145,18 @@ impl Client {
         Ok(found)
     }
 
+    /// The shows of `guids` THIS server holds, in every library that has one, with their external ids
+    /// (`includeGuids=1`): [`Client::find_by_guids`]'s lookup for a caller that needs the records.
+    /// `None`: a chunk was not answered, which is not "absent".
+    pub fn shows_by_guids(&self, guids: &[String]) -> Option<Vec<Metadata>> {
+        let mut found = Vec::new();
+        for (path, chunk) in guid_lookup_paths(GuidKind::Show, guids) {
+            let page = self.get_json(&format!("{path}&includeGuids=1"))?;
+            found.extend(page.metadata.into_iter().filter(|item| chunk.contains(&item.guid) && !item.rating_key.is_empty()));
+        }
+        Some(found)
+    }
+
     /// Sorted/filtered/paged section listing — the Library browse grid's one fetch.
     /// `GET /library/sections/{k}/all?includeMeta=1&sort=…&genre=…` plus the paging window
     /// → `.metadata[]` + `total_size` (+ `.meta` when `include_meta`).

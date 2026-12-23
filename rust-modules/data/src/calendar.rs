@@ -178,9 +178,11 @@ impl Want {
             Ask::Show(_) => serde_json::from_slice::<WireShow>(body).ok()?.reduce(),
             Ask::Named(_) => {
                 let found: Vec<WireFound> = serde_json::from_slice(body).ok()?;
-                let mut near = found.into_iter().filter_map(|f| f.show?.reduce()).filter(|(show, _)| self.is_named(show));
-                let only = near.next()?;
-                near.next().is_none().then_some(only)
+                let near: Vec<_> = found.into_iter().filter_map(|f| f.show?.reduce()).filter(|(show, _)| self.is_named(show)).collect();
+                // The two sources can disagree on the year by one; the same year wins over a near one.
+                let same: Vec<_> = near.iter().filter(|(show, _)| show.year == self.year).cloned().collect();
+                let mut best = if same.is_empty() { near } else { same };
+                if best.len() == 1 { best.pop() } else { None }
             }
         }
     }
@@ -679,6 +681,8 @@ mod tests {
         let dark = [wire_show(9, "Dark", "null", true), wire_show(10, "Dark Matter", "4", true)];
         assert_eq!(find(&Want { year: 2025, ..want("DARK (2024)", Some("33")) }, &dark), Some(9), "it has no id there");
         assert_eq!(find(&Want { year: 2017, ..want("Dark", None) }, &dark), None, "another year is another show");
+        let traitors = [wire_show(1, "The Traitors", "1", true).replace("2024-05", "2023-01"), wire_show(2, "The Traitors", "2", true)];
+        assert_eq!(find(&want("The Traitors", None), &traitors), Some(2), "the same year wins over a near one");
     }
 
     #[test]

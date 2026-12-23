@@ -1,7 +1,7 @@
 //! Runner for the calendar of upcoming episodes ([`plx_data::calendar`]).
 //!
-//! It asks each server which shows the viewer has watched, and TVmaze about those shows and the
-//! Watchlist's, one at a time. An answer is kept on disk and stands for about a week, so a normal day
+//! It asks each server which shows the viewer has watched and which of the Watchlist's it holds, and
+//! TVmaze about those shows and the rest of the Watchlist, one at a time. An answer is kept on disk and stands for about a week, so a normal day
 //! asks about a few shows or none. A show whose page is opened goes first. What is known lands on the
 //! frame thread as one new [`CalendarView`]. A question names a show, never the viewer or an account.
 //!
@@ -190,6 +190,7 @@ impl CalendarDriver {
             let since = |at: i64, age: i64| (0..age).contains(&(now.clock.unix_s - at));
             if self.failed_at.is_some_and(|at| since(at, if now.open { RETRY_OPEN_S } else { RETRY_S })) { return; }
             scan = !same_seat || self.library.is_none()
+                || self.built.as_ref().is_some_and(|b| b.who.wished != who.wished)
                 || !since(self.library_at, if now.open { LIBRARY_AGE_OPEN_S } else { LIBRARY_AGE_S });
             let current = self.built.as_ref().is_some_and(|b| {
                 b.who == who && b.today == now.clock.today() && b.utc_offset_s == now.clock.utc_offset_s
@@ -281,7 +282,7 @@ fn run(job: Job) -> Landed {
         What::Everything { rows, .. } => ("everything", rows.len()),
     };
     plx_base::eventlog::log(&format!(
-        "calendar: turn={kind} scan={} asked={asked} known={} rows={rows} failed={failed}", job.scan, book.entries.len(),
+        "calendar: turn={kind} scan={} asked={asked} known={} rows={rows} failed={failed}", job.scan, book.entries.len()
     ));
     Landed { who: job.who, book, clock: job.clock, failed, what }
 }
@@ -309,7 +310,7 @@ fn run_everything(job: &Job, book: &mut Arc<Book>, asked: &mut usize) -> (bool, 
     let mut library = job.library.clone();
     let mut scanned = false;
     if job.scan {
-        if let Some(new) = watched(&job.who.servers) {
+        if let Some(new) = scan(&job.who) {
             library = Some(Arc::new(new));
             scanned = true;
         }
@@ -411,11 +412,27 @@ fn tv_libraries(servers: &[ServerId], mut each: impl FnMut(&Client, ServerId, i6
 
 fn pair(k: &str, v: &str) -> (String, String) { (k.to_owned(), v.to_owned()) }
 
-/// The shows the viewer has watched some of, the most recent first. The servers sort by that, so only
-/// the watched ones are read, however many the libraries hold.
+/// The shows of the servers the calendar follows: watched, or on the Watchlist. `None`: no server answered.
+fn scan(who: &Household) -> Option<Vec<LibraryShow>> {
+    let mut shows = watched(&who.servers)?;
+    let seen = shows.len();
+    let guids: Vec<String> = who.wished.iter().map(|wish| wish.guid.clone()).collect();
+    for &sid in &who.servers {
+        let found = plx_plex::plex::client_for(sid).and_then(|client| client.shows_by_guids(&guids)).unwrap_or_default();
+        for show in found.into_iter().map(|item| library_show(sid, item)) {
+            if !shows.iter().any(|s| s.sid == show.sid && s.rk == show.rk) { shows.push(show); }
+        }
+    }
+    plx_base::eventlog::log(&format!("calendar: watched={seen} more on the Watchlist={}", shows.len() - seen));
+    Some(shows)
+}
+
+/// The shows the viewer has watched some of, the most recent first. The servers do the choosing, so
+/// only those are read, however many the libraries hold. `lastViewedAt` cannot choose: a show whose
+/// episodes were marked elsewhere has watched episodes and no date of its own.
 fn watched(servers: &[ServerId]) -> Option<Vec<LibraryShow>> {
     let mut found: Vec<(i64, LibraryShow)> = Vec::new();
-    let filters = [pair("type", "2"), pair("includeGuids", "1")];
+    let filters = [pair("type", "2"), pair("viewedLeafCount>>", "0"), pair("includeGuids", "1")];
     tv_libraries(servers, |client, sid, section_key| {
         let mut start = 0;
         loop {
@@ -424,12 +441,12 @@ fn watched(servers: &[ServerId]) -> Option<Vec<LibraryShow>> {
             };
             let Some(page) = client.section_items_query(&query) else { return };
             let got = page.metadata.len() as i64;
-            let all_viewed = page.metadata.last().is_some_and(|item| item.last_viewed_at > 0);
-            found.extend(page.metadata.into_iter()
-                .filter(|item| item.last_viewed_at > 0 && item.viewed_leaf_count > 0)
+            // A server that ignores the filter lists its whole library: stop at the first unwatched page.
+            let any = page.metadata.iter().any(|item| item.viewed_leaf_count > 0);
+            found.extend(page.metadata.into_iter().filter(|item| item.viewed_leaf_count > 0)
                 .map(|item| (item.last_viewed_at, library_show(sid, item))));
             start += got;
-            if got < PAGE || !all_viewed { return; }
+            if got < PAGE || !any { return; }
         }
     })?;
     found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
