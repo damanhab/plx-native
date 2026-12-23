@@ -11,6 +11,8 @@
   "under_posters.sample_genre": "Drama",
   "under_posters.sort_value": "Valor d'ordenació",
   "under_posters.sort_value_detail": "Substitueix la línia de detalls en ordenar.",
+  "under_posters.online_art": "Pòsters de Plex en línia",
+  "under_posters.online_art_detail": "Pòsters de Plex en línia, no del servidor.",
   "under_posters.value_today": "Avui",
   "under_posters.value_yesterday": "Ahir",
   "under_posters.value_never": "Mai",

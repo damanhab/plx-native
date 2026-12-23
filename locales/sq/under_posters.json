@@ -11,6 +11,8 @@
   "under_posters.sample_genre": "Dramë",
   "under_posters.sort_value": "Vlera e renditjes",
   "under_posters.sort_value_detail": "Zëvendëson rreshtin e detajeve kur biblioteka është e renditur.",
+  "under_posters.online_art": "Posterat e Plex në internet",
+  "under_posters.online_art_detail": "Posterat nga Plex në internet, jo nga serveri yt.",
   "under_posters.value_today": "Sot",
   "under_posters.value_yesterday": "Dje",
   "under_posters.value_never": "Asnjëherë",

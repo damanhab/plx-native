@@ -11,6 +11,8 @@
   "under_posters.sample_genre": "Drama",
   "under_posters.sort_value": "Način sortiranja",
   "under_posters.sort_value_detail": "Zamjenjuje redak s pojedinostima dok je biblioteka sortirana.",
+  "under_posters.online_art": "Plex posteri s interneta",
+  "under_posters.online_art_detail": "Posteri s Plexa na internetu, ne s vašeg poslužitelja.",
   "under_posters.value_today": "Danas",
   "under_posters.value_yesterday": "Jučer",
   "under_posters.value_never": "Nikad",

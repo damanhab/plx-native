@@ -11,6 +11,8 @@
   "under_posters.sample_genre": "剧情",
   "under_posters.sort_value": "排序值",
   "under_posters.sort_value_detail": "媒体库排序时替换详情行。",
+  "under_posters.online_art": "Plex 在线海报",
+  "under_posters.online_art_detail": "使用 Plex 在线海报，而非服务器上的海报。",
   "under_posters.value_today": "今天",
   "under_posters.value_yesterday": "昨天",
   "under_posters.value_never": "从未",
