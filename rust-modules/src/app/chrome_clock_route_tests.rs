@@ -86,7 +86,7 @@ fn the_clock_is_no_focus_stop_and_no_hit_target() {
     elems.extend(w.elem());
     assert!(!elems.is_empty() && elems.iter().all(|elem| *elem >= plx_ui::dispatch::STRIP_BASE),
         "every stop the walk reached is the chip or a pill of the strip: {elems:?}");
-    let strip: Vec<u32> = (0..8).map(|i| plx_ui::dispatch::STRIP_BASE + i).collect();
+    let strip: Vec<u32> = (0..9).map(|i| plx_ui::dispatch::STRIP_BASE + i).collect();
     assert!(elems.iter().all(|elem| strip.contains(elem)), "{elems:?}");
 
     let before = (w.focus(), w.on(&AppArg::Home));

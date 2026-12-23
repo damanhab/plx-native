@@ -127,7 +127,7 @@ fn library_strip_profile_navigation_and_armed_pill_use_the_actual_engine_identit
             .strip
             .iter()
             .position(|member| member.elem == search.elem),
-        Some(5),
+        Some(6),
         "Search's displayed slot is not its stable control identity"
     );
     rig.take_observed_library_commands();
