@@ -146,10 +146,10 @@ fn the_page_has_a_title_switch_two_details_rows_a_sort_value_switch_and_reset_wi
     let mut unique = keys.clone();
     unique.sort_unstable();
     unique.dedup();
-    assert_eq!(unique.len(), 5, "each row has its own key");
+    assert_eq!(unique.len(), 6, "each row has its own key");
     assert!(keys.iter().all(|k| *k < crate::registry::BAND));
     let rows: Vec<usize> = keys.iter().map(|k| page.form.index_of_key(RowKey(*k)).expect("the row is in the form")).collect();
-    assert_eq!(rows, vec![0, 1, 2, 3, 4], "Title, Movie details, TV show details, Sort value, Reset in that order");
+    assert_eq!(rows, vec![0, 1, 2, 3, 4, 5], "Title, Movie details, TV show details, Sort value, Plex online posters, Reset in that order");
 }
 
 /// The left column's sentence for each row of the page, as the design words it.

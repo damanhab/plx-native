@@ -2083,16 +2083,11 @@ fn load_online(
     srv: ServerId,
     k: &online::Key<'_>,
     cache_gen: u64,
-) -> Loaded<(*mut c_uchar, c_int, c_int)> {
-    let decode = |b: &[u8]| {
-        let (mut dw, mut dh) = (0, 0);
-        let p = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut dw, &mut dh);
-        (!p.is_null()).then_some((p, dw, dh))
-    };
+) -> Loaded<(c_int, c_int, Box<[u8]>)> {
     let mut asked_again = false;
     if let online::Resolved::Url(url) = online::resolve(k.hex, cache_gen) {
         let real = transcode_request(client, &url, k.w, k.h, false);
-        let mut loaded = load_art(client, srv, &real, cache_gen, decode);
+        let mut loaded = load_art(client, srv, &real, cache_gen, decode_owned_rgba);
         if loaded.art.is_some() {
             loaded.stale = None;
             return loaded;
@@ -2103,7 +2098,7 @@ fn load_online(
         return Loaded { art: None, from_disk: false, stale: None, transient: asked_again };
     }
     let fallback = transcode_request(client, k.fallback, k.w, k.h, false);
-    let mut loaded = load_art(client, srv, &fallback, cache_gen, decode);
+    let mut loaded = load_art(client, srv, &fallback, cache_gen, decode_owned_rgba);
     loaded.stale = None;
     loaded
 }
@@ -2246,9 +2241,7 @@ fn poster_worker() {
                 }
             } else if let Some(k) = online::parse_key(&key_s) {
                 let loaded = load_online(client, srv, &k, cache_gen);
-                if let Some((p, dw, dh)) = loaded.art {
-                    (px, w, h) = (p, dw, dh);
-                }
+                raw = loaded.art;
                 trace::disk(idx, gen, if loaded.from_disk { "hit" } else { "net" });
                 transient = loaded.transient;
             } else {

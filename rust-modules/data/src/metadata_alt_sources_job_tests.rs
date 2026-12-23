@@ -47,7 +47,7 @@ fn exact_job_addr_whole_snapshot_and_origin_inclusive_roster_start_nothing() {
 }
 
 #[test]
-fn no_guid_or_one_roster_slot_settles_without_a_job() {
+fn no_guid_or_an_empty_roster_settles_without_a_job_and_one_server_is_asked() {
     let _serial = plx_base::testlock::serial();
     let (a, _, keys) = roster();
     let mut state = MetadataState::default();
@@ -56,11 +56,14 @@ fn no_guid_or_one_roster_slot_settles_without_a_job() {
     assert!(state.jobs.is_empty());
     assert_eq!(adapter.alt_done.load(Ordering::SeqCst), 1);
     plx_plex::plex::reset_servers_for_test();
+    request_alt_sources(&mut state, &adapter, a, "x", "guid", &crate::pms::registry_keys_for_test());
+    assert!(state.jobs.is_empty());
+    assert_eq!(adapter.alt_done.load(Ordering::SeqCst), 2);
+    // The fork's rule: a lone server is asked too, because two of its libraries may hold copies.
     let a = plx_plex::plex::register_for_test("one", "127.0.0.1", 9, "a", "cid");
     let keys = crate::pms::registry_keys_for_test();
     request_alt_sources(&mut state, &adapter, a, "x", "guid", &keys);
-    assert!(state.jobs.is_empty());
-    assert_eq!(adapter.alt_done.load(Ordering::SeqCst), 2);
+    assert_eq!(state.jobs.len(), 1);
 }
 
 #[test]
