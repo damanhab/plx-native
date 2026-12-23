@@ -213,7 +213,7 @@ fn bare_episode(m: &mut plx_data::pms::PmsMovie) {
     m.kind = 3; m.title = "Pilot".into(); m.show_title = "Severance".into(); m.season_index = 1; m.ep_index = 8;
 }
 /// An episode the server numbered neither by season nor by episode (a date-numbered series, an
-/// item mid-scan): its address is empty, so the line says what it is.
+/// item mid-scan): its address is empty, so the line is its own title.
 fn unnumbered_episode(m: &mut plx_data::pms::PmsMovie) {
     m.kind = 3; m.title = "Pilot".into(); m.show_title = "Severance".into(); m.season_index = 0; m.ep_index = 0;
 }
@@ -231,8 +231,8 @@ const TILES: [Tile; 8] = [
            details: ["Season 6", "Comedy", "1080p \u{b7} HDR", "TV-14 \u{b7} 8.5"] },
     Tile { name: "a season the server titled itself", edit: specials, title: "The Office", details: ["Specials"; 4] },
     Tile { name: "a show with a year only", edit: bare_show, title: "Severance", details: ["2022"; 4] },
-    Tile { name: "an episode with no facts", edit: bare_episode, title: "Pilot", details: ["S1 \u{b7} E8"; 4] },
-    Tile { name: "an unnumbered episode", edit: unnumbered_episode, title: "Pilot", details: ["Episode"; 4] },
+    Tile { name: "an episode with no facts", edit: bare_episode, title: "Severance", details: ["S1 \u{b7} E8 \u{b7} Pilot"; 4] },
+    Tile { name: "an unnumbered episode", edit: unnumbered_episode, title: "Severance", details: ["Pilot"; 4] },
     Tile { name: "a season with no title or number", edit: untitled_specials, title: "The Office", details: ["Specials"; 4] },
     Tile { name: "a movie with a year only", edit: bare_movie, title: "Heat", details: ["1995"; 4] },
 ];
@@ -257,7 +257,7 @@ fn home_tile(name: &str, edit: fn(&mut plx_data::pms::PmsMovie)) -> World {
 }
 
 /// Home's focused tile, whatever its kind, says what the setting turns on: Title names the tile by
-/// the name a reader knows it by (a season by its SHOW), and the picked details line is the picked
+/// the name a reader knows it by (a season or an episode by its SHOW), and the picked details line is the picked
 /// facts, or the tile's identity when it has none of them, never an open band over nothing.
 #[test]
 fn a_poster_shelf_tile_of_any_kind_never_leaves_a_turned_on_line_empty() {
@@ -373,7 +373,9 @@ fn a_setting_changed_under_a_kept_home_reaches_the_card_after_back() {
 /// under a closed band, before the walk and after it), its lines ending above that heading.
 #[test]
 fn a_released_poster_is_captioned_at_rest_after_a_held_walk() {
-    use plx_ui::cards::band_open_for;
+    // Home names every poster at rest while Title is On, in room each shelf's own pitch adds.
+    let open_for = |title: bool, band: f32| plx_ui::cards::band_open_for(band)
+        + if title { plx_ui::cards::REST_NAME_ROOM } else { 0.0 };
     const STEPS: usize = 8;
     // The pop of every card that is not at exactly 1.0, as `(shelf, card, pop)`.
     let off_rest = |w: &World| -> Vec<(usize, usize, f32)> {
@@ -406,7 +408,7 @@ fn a_released_poster_is_captioned_at_rest_after_a_held_walk() {
         set(&mut w, title, details);
         assert_eq!(off_rest(&w).len(), 1, "{setting}: premise: the first card holds focus and is the only one popped");
         let before = next_heading(&mut w, &setting) - closed;
-        assert!((before - band_open_for(band)).abs() < 0.5, "{setting}: premise: before the walk the shelf opens {before} px, the {band} px band asks {}", band_open_for(band));
+        assert!((before - open_for(title, band)).abs() < 0.5, "{setting}: premise: before the walk the shelf opens {before} px, the {band} px band asks {}", open_for(title, band));
         for _ in 0..STEPS { w.tap(Key::Right, 2); }
         w.frames(120);
         let off = off_rest(&w);
@@ -417,6 +419,6 @@ fn a_released_poster_is_captioned_at_rest_after_a_held_walk() {
         let want: Vec<String> = title.then(|| format!("Card {}", card + 1)).into_iter().chain(line.map(str::to_owned)).collect();
         assert_eq!(w.drawn().caption_lines(), want, "{setting}: only the landed poster is captioned, by the setting's lines");
         let opened = next_heading(&mut w, &setting) - closed;
-        assert!((opened - band_open_for(band)).abs() < 0.5, "{setting}: the shelf opens {opened} px, the {band} px band asks {}", band_open_for(band));
+        assert!((opened - open_for(title, band)).abs() < 0.5, "{setting}: the shelf opens {opened} px, the {band} px band asks {}", open_for(title, band));
     }
 }

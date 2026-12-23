@@ -184,6 +184,8 @@ fn grade_shelf_bands(w: &mut World, surface: &str, focused: &str, next: &str) {
         assert_eq!(band_h(&policy), band, "{surface}: premise: the policy's band for title {title}, {details:?}");
         assert!((band_open_for(band) - grows).abs() < 0.5, "{surface}: premise: the layout's growth for a {band} band");
         let (band, grows) = (band_h(&policy), band_open_for(band_h(&policy)) - baseline);
+        // Home names every poster at rest while Title is On, in room each shelf's own pitch adds.
+        let grows = grows + if surface == "Home" && title { plx_ui::cards::REST_NAME_ROOM } else { 0.0 };
         let opened = pitch(w, title, details) - closed;
         assert!((opened - grows).abs() < 0.5,
             "{surface}: the page opens {opened} px for title {title}, {details:?}; the {band} px band asks {grows}");
