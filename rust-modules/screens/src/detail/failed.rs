@@ -19,9 +19,9 @@ use plx_ui::widgets::{StatusKind, StatusOverlay};
 use plx_ui::Rect;
 
 /// The read-out's one control. A local id of its own, the next one above the hero's ids
-/// ([`super::hero::ELEM_AUDIO_SUBTITLES`]); like them it is its own engine key
+/// ([`super::hero::ELEM_UPCOMING`]); like them it is its own engine key
 /// (`DetailScreen::is_identity_local`).
-pub const RETRY_ELEM: u32 = super::hero::ELEM_AUDIO_SUBTITLES + 1;
+pub const RETRY_ELEM: u32 = super::hero::ELEM_UPCOMING + 1;
 
 /// The read-out's one focus group, declared in place of every other group while the page is
 /// failed (`DetailScreen::groups`).

@@ -235,5 +235,6 @@ fn the_calendar_disc_follows_the_round_buttons_and_moves_none() {
     let (c, k) = hero_ctls(HeroSet { alt: true, ..with });
     assert_eq!(c[k - 2..k], [HeroCtl::Upcoming, HeroCtl::Alt]);
     assert_eq!(HeroCtl::of_elem(HeroCtl::Upcoming.elem()), Some(HeroCtl::Upcoming));
+    assert_eq!(HeroCtl::of_elem(crate::detail::failed::RETRY_ELEM), None, "Retry's key is no control's: a shared one can never take focus");
     assert_eq!(HeroCtl::of_a11y_name(HeroCtl::Upcoming.a11y_name()), Some(HeroCtl::Upcoming));
 }
