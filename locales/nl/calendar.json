@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Kalender",
   "calendar.page.copy": "Uitzenddata van TVmaze.com",
-  "calendar.scope.mine": "Mijn series",
-  "calendar.scope.all": "Alle series",
   "calendar.day.today": "Vandaag",
   "calendar.day.tomorrow": "Morgen",
   "calendar.day.header": "{weekday} {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "Programma ophalen…",
   "calendar.state.failed": "Het programma kon niet worden geladen",
   "calendar.empty.mine": "Geen nieuwe afleveringen in de komende 30 dagen",
-  "calendar.empty.all": "Geen nieuwe afleveringen in de komende 30 dagen",
+  "calendar.empty.show": "Geen komende afleveringen aangekondigd",
+  "calendar.show.title": "Komende afleveringen",
   "calendar.show.next": "Volgende aflevering: {day}"
 }

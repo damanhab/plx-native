@@ -903,9 +903,13 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
         let has_offer = bridge.update_view().offer.is_some();
         (changed, opened, has_offer)
     };
-    let calendar_open = app.pages.top_arg() == Some(&AppArg::Extension(plx_screens::calendar::KIND));
+    let (calendar_open, calendar_item) = match app.pages.top_arg() {
+        Some(AppArg::Extension(plx_screens::calendar::KIND)) => (true, None),
+        Some(AppArg::Content(plx_screens::registry::ContentArg::Detail { sid, rk })) => (false, Some((*sid, rk.as_str()))),
+        _ => (false, None),
+    };
     let calendar_changed = app.runtime.bridge(&mut app.bridge)
-        .calendar_pump(clock::now(), calendar_open, main_ui, playing);
+        .calendar_pump(clock::now(), calendar_open, calendar_item, main_ui, playing);
     if update_changed || calendar_changed {
         app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
     }

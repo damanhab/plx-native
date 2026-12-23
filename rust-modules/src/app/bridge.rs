@@ -1920,12 +1920,16 @@ impl Bridge<'_> {
         dot_changed || inputs_changed
     }
 
-    /// One look at the calendar: what has landed, and whether the schedule or the libraries are due.
-    /// Answers whether the screens have something new to draw.
-    pub(crate) fn calendar_pump(&mut self, now_ms: u32, open: bool, main_ui: bool, playing: bool) -> bool {
+    /// One look at the calendar: what has landed, and whether anything is due. `item` is the item whose
+    /// page is on top. Answers whether the screens have something new to draw.
+    pub(crate) fn calendar_pump(&mut self, now_ms: u32, open: bool, item: Option<(plx_plex::plex::ServerId, &str)>,
+        main_ui: bool, playing: bool) -> bool {
         if !self.retained.live_screen_inputs || !self.calendar.due(now_ms) { return false; }
         let Some(wall) = self.retained.wall() else { return false };
         if open { self.watchlist_open_if_idle(); }
+        let show = item.filter(|(sid, rk)| self.stores.metadata_view().current()
+            .is_some_and(|d| d.is_show && d.sid == *sid && d.rk == *rk));
+        self.calendar.note_show(show.map(|(sid, rk)| super::adapters::calendar::ShowRef { sid, rk: rk.to_owned() }));
         let list = self.stores.watchlist.view();
         let mut wished: Vec<_> = list.shows().map(|row| plx_data::calendar::Wished {
             guid: row.guid.clone(), hex: row.hex, title: row.title.clone(), year: row.year.unwrap_or(0),
@@ -1939,7 +1943,8 @@ impl Bridge<'_> {
             art_server: list.art_server().unwrap_or(plx_plex::plex::ServerId::UNSET),
         };
         self.calendar.look(&super::adapters::calendar::Now {
-            ms: now_ms, unix_s: wall.unix_ms.div_euclid(1_000), utc_offset_s: wall.utc_offset_s, open, main_ui, playing,
+            ms: now_ms, open, main_ui, playing,
+            clock: plx_data::calendar::Clock { unix_s: wall.unix_ms.div_euclid(1_000), utc_offset_s: wall.utc_offset_s },
         }, who);
         self.publish_calendar()
     }
@@ -1950,11 +1955,6 @@ impl Bridge<'_> {
         self.retained.screen_inputs.calendar = std::sync::Arc::clone(view);
         self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
         true
-    }
-
-    pub(crate) fn calendar_set_scope(&mut self, scope: plx_data::calendar::Scope) {
-        self.calendar.set_scope(scope);
-        self.publish_calendar();
     }
 
     pub(crate) fn calendar_erased(&mut self) {
@@ -4064,9 +4064,9 @@ impl plx_ui::screen::Mounter<AppHost> for ExtensionMounter<'_> {
         cx: &Cx<'_, AppHost>,
         fx: &mut Effects<'_, AppHost>,
     ) -> Box<dyn plx_ui::screen::Screen<AppHost>> {
-        // The calendar is this app's own page, mounted with the others below.
+        // The calendars are this app's own pages, mounted with the others below.
         let extension = match arg {
-            AppArg::Extension(kind) if *kind != plx_screens::calendar::KIND => Some(kind),
+            AppArg::Extension(kind) if !matches!(*kind, plx_screens::calendar::KIND | plx_screens::calendar::KIND_SHOW) => Some(kind),
             _ => None,
         };
         if let Some(kind) = extension {

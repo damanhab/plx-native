@@ -158,6 +158,7 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
     let mut screen = DetailScreen {
         caption_policy: crate::registry::captions::policy(),
         delete_allowed: false,
+        upcoming: false,
         entry: EntryId(7),
         sid,
         rk: rk.into(),
@@ -1421,6 +1422,7 @@ fn hero_focus_follows_its_control_when_the_set_grows_under_it() {
 #[test]
 fn hero_focus_stays_in_place_when_also_available_lands() {
     let before = hero::HeroSet {
+        upcoming: false,
         delete: false,
         play_trailer: false,
         watchlist: true,
@@ -1593,6 +1595,7 @@ fn a_landed_view_state_refresh_puts_the_browsed_season_back_and_never_steers_ano
 fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
     let y = 812.0;
     let set = hero::HeroSet {
+        upcoming: false,
         delete: false,
         play_trailer: false,
         watchlist: true,
@@ -6162,6 +6165,7 @@ fn the_hero_controls_that_play_or_write_have_a_subject_and_the_rest_have_none() 
         (hero::HeroCtl::Alt, false),
         (hero::HeroCtl::Version, false),
         (hero::HeroCtl::AudioSubtitles, false),
+        (hero::HeroCtl::Upcoming, false),
         (hero::HeroCtl::More, false),
     ] {
         assert_eq!(hero_control_subject(ctl, &d, None).is_some(), acts, "{}", ctl.a11y_name());

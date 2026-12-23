@@ -942,7 +942,7 @@ pub fn update_check_dirs() -> Vec<PathBuf> {
     install_dir_candidates(ENV_STEERABLE, app_id(), "update", in_runtime_dir("update"))
 }
 
-/// Where the calendar's copy of the public schedule lives, best first: the same install-scoped ladder
+/// Where the calendar's saved air dates live, best first: the same install-scoped ladder
 /// as [`update_check_dirs`], keyed by `"calendar"`.
 pub fn calendar_dirs() -> Vec<PathBuf> {
     install_dir_candidates(ENV_STEERABLE, app_id(), "calendar", in_runtime_dir("calendar"))

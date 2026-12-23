@@ -179,6 +179,8 @@ pub struct DetailScreen {
     caption_policy: plx_ui::caption_policy::CaptionPolicy,
     /// Derived frame input: the captured profile and server allow deletion.
     delete_allowed: bool,
+    /// The calendar has episodes to come for this page's show (`CalendarView::upcoming`).
+    upcoming: bool,
     entry: EntryId,
     sid: ServerId,
     rk: String,
@@ -567,6 +569,7 @@ impl DetailScreen {
         Self {
             caption_policy: crate::registry::caption_policy_of(plx_plex::plex::session::UnderPosters::DEFAULT),
             delete_allowed: false,
+            upcoming: false,
             entry,
             sid,
             rk,
@@ -893,7 +896,7 @@ impl DetailScreen {
                 hero::HeroCtl::Restart | hero::HeroCtl::Version | hero::HeroCtl::AudioSubtitles => true,
                 // Never moved into the menu (`hero::overflow_ctls`): they keep their own disc or pill.
                 hero::HeroCtl::Play | hero::HeroCtl::Trailer | hero::HeroCtl::Alt | hero::HeroCtl::Watchlist
-                | hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched | hero::HeroCtl::More => false,
+                | hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched | hero::HeroCtl::Upcoming | hero::HeroCtl::More => false,
             })
             .copied()
             .collect();
@@ -2361,7 +2364,8 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
         let captions_changed = crate::registry::moved(&mut self.caption_policy, crate::registry::captions::policy_for(inputs));
         let deletion_changed = crate::registry::moved(&mut self.delete_allowed,
             inputs.deletable.iter().any(|(sid, _)| *sid == self.sid));
-        if captions_changed || deletion_changed {
+        let upcoming_changed = crate::registry::moved(&mut self.upcoming, !inputs.calendar.upcoming(self.sid, &self.rk).is_empty());
+        if captions_changed || deletion_changed || upcoming_changed {
             fx.invalidate(Provenance::Nav);
         }
         let policy = Some(self.caption_policy);
@@ -3508,6 +3512,7 @@ impl DetailScreen {
                         hero::HeroCtl::Restart | hero::HeroCtl::Trailer | hero::HeroCtl::GoToShow | hero::HeroCtl::Version
                         | hero::HeroCtl::AudioSubtitles => hero::face(ctl).map(|f| f.0).unwrap_or_else(|| unreachable!()),
                         hero::HeroCtl::More => plx_ui::icons::Icon::More,
+                        hero::HeroCtl::Upcoming => plx_ui::icons::Icon::Calendar,
                         hero::HeroCtl::MarkWatched => plx_ui::icons::Icon::Check,
                         hero::HeroCtl::MarkUnwatched => plx_ui::icons::Icon::Minus,
                         // At either rest the plain face; only a flip in flight layers the fill.
@@ -4811,6 +4816,7 @@ impl DetailScreen {
             go_show: self.detail(meta).is_some_and(|d| hero::go_to_show_target(d).is_some()),
             restart,
             trailer: false,
+            upcoming: self.upcoming && self.detail(meta).is_some_and(|d| d.is_show),
             alt: self.alt_available(meta),
             mark,
             watchlist: self.detail(meta).is_some_and(|d| plx_plex::plex::catalog_hex_of_guid(&d.guid).is_some()),
@@ -5070,6 +5076,11 @@ impl DetailScreen {
                     }
                 }
             }
+            hero::HeroCtl::Upcoming => {
+                if self.hero_set(meta).upcoming {
+                    self.content(fx, ContentReq::ShowCalendar);
+                }
+            }
             hero::HeroCtl::More => {
                 // only while the row has a … to press (the permission behind Delete can be withdrawn)
                 if hero::index_of(self.hero_set(meta), hero::HeroCtl::More).is_some() {
@@ -5268,7 +5279,7 @@ pub(crate) fn hero_control_subject<'a>(
         HeroCtl::Play | HeroCtl::Restart => Some(if d.is_show { d.play_rk() } else { selected.map_or(d.play_rk(), |m| m.rk.as_str()) }),
         HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => Some(d.resume_episode().map_or(d.rk.as_str(), |ep| ep.rk.as_str())),
         HeroCtl::Watchlist | HeroCtl::Trailer => Some(d.rk.as_str()),
-        HeroCtl::GoToShow | HeroCtl::Alt | HeroCtl::Version | HeroCtl::AudioSubtitles | HeroCtl::More => None,
+        HeroCtl::GoToShow | HeroCtl::Alt | HeroCtl::Version | HeroCtl::AudioSubtitles | HeroCtl::Upcoming | HeroCtl::More => None,
     }
 }
 

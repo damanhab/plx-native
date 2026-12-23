@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Calendari",
   "calendar.page.copy": "Dates d’emissió de TVmaze.com",
-  "calendar.scope.mine": "Les meves sèries",
-  "calendar.scope.all": "Totes les sèries",
   "calendar.day.today": "Avui",
   "calendar.day.tomorrow": "Demà",
   "calendar.day.header": "{weekday} {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "S’està obtenint la programació…",
   "calendar.state.failed": "No s’ha pogut carregar la programació",
   "calendar.empty.mine": "Cap episodi nou en els pròxims 30 dies",
-  "calendar.empty.all": "Cap episodi nou en els pròxims 30 dies",
+  "calendar.empty.show": "No hi ha cap episodi anunciat",
+  "calendar.show.title": "Pròxims episodis",
   "calendar.show.next": "Pròxim episodi: {day}"
 }

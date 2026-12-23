@@ -87,6 +87,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
     let mut screen = DetailScreen {
         caption_policy: crate::registry::captions::policy(),
         delete_allowed: false,
+        upcoming: false,
         entry: EntryId(8),
         sid,
         rk: rk.into(),

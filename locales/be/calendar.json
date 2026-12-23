@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Каляндар",
   "calendar.page.copy": "Даты выхаду: TVmaze.com",
-  "calendar.scope.mine": "Мае серыялы",
-  "calendar.scope.all": "Усе серыялы",
   "calendar.day.today": "Сёння",
   "calendar.day.tomorrow": "Заўтра",
   "calendar.day.header": "{weekday}, {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "Загружаем расклад…",
   "calendar.state.failed": "Не атрымалася загрузіць расклад",
   "calendar.empty.mine": "Няма новых серый у бліжэйшыя 30 дзён",
-  "calendar.empty.all": "Няма новых серый у бліжэйшыя 30 дзён",
+  "calendar.empty.show": "Новыя серыі пакуль не аб’яўлены",
+  "calendar.show.title": "Бліжэйшыя серыі",
   "calendar.show.next": "Наступная серыя: {day}"
 }

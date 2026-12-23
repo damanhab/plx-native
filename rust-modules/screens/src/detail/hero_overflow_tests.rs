@@ -109,6 +109,7 @@ fn more_is_never_a_single_item_and_always_ends_the_round_buttons() {
     for bits in 0..128u32 {
         for mark in [PosterMark::None, PosterMark::InProgress, PosterMark::Watched] {
             let s = HeroSet {
+                upcoming: false,
                 delete: false,
                 play_trailer: false,
                 watchlist: bits & 1 != 0, go_show: bits & 2 != 0, version: bits & 4 != 0, restart: bits & 8 != 0,
@@ -192,6 +193,7 @@ fn delete_brings_the_more_button_and_keeps_at_most_two_round_actions() {
 
     for bits in 0..128u32 {
         let s = HeroSet {
+            upcoming: false,
             delete: true,
             play_trailer: false,
             watchlist: bits & 1 != 0, go_show: bits & 2 != 0, version: bits & 4 != 0, restart: bits & 8 != 0,
@@ -218,4 +220,20 @@ fn play_trailer_brings_the_more_button_and_keeps_at_most_two_round_actions() {
     let three = with_play_trailer(set(true, PosterMark::InProgress, false, true, false));
     assert_eq!(row(three), [Play, Watchlist, MarkWatched, More]);
     assert_eq!(under_more(three), [Restart], "the third action moves under … ahead of Play Trailer");
+}
+
+/// The calendar disc lands after the page, so it stands after every round button and … and moves none
+/// of them; only the *Also available* pill follows it.
+#[test]
+fn the_calendar_disc_follows_the_round_buttons_and_moves_none() {
+    let without = HeroSet { watchlist: true, play_trailer: true, tracks: true, ..Default::default() };
+    let with = HeroSet { upcoming: true, ..without };
+    let (a, n) = hero_ctls(without);
+    let (b, m) = hero_ctls(with);
+    assert_eq!((m, &b[..n], b[n]), (n + 1, &a[..n], HeroCtl::Upcoming));
+    assert_eq!(overflow_ctls(with), overflow_ctls(without));
+    let (c, k) = hero_ctls(HeroSet { alt: true, ..with });
+    assert_eq!(c[k - 2..k], [HeroCtl::Upcoming, HeroCtl::Alt]);
+    assert_eq!(HeroCtl::of_elem(HeroCtl::Upcoming.elem()), Some(HeroCtl::Upcoming));
+    assert_eq!(HeroCtl::of_a11y_name(HeroCtl::Upcoming.a11y_name()), Some(HeroCtl::Upcoming));
 }

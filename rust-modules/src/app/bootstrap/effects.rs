@@ -216,7 +216,7 @@ fn content_request(request: &plx_screens::registry::ContentReq) -> Result<Value,
         ContentReq::Push(arg) => json!({"push":content(arg)}),
         ContentReq::Present(arg) => json!({"present":content(arg)}),
         ContentReq::Back => json!("back"),
-        ContentReq::CalendarScope(scope) => json!({"calendar_scope":*scope == plx_data::calendar::Scope::All}),
+        ContentReq::ShowCalendar => json!("show_calendar"),
         ContentReq::PreviewStart { sid, rk, part, vcodec, acodec, title } =>
             json!({"preview_start":{"sid":sid.raw(),"rk":rk,"part":part,
                 "vcodec":vcodec,"acodec":acodec,"title":title}}),

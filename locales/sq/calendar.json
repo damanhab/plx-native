@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Kalendari",
   "calendar.page.copy": "Datat e transmetimit nga TVmaze.com",
-  "calendar.scope.mine": "Serialet e mia",
-  "calendar.scope.all": "Të gjitha serialet",
   "calendar.day.today": "Sot",
   "calendar.day.tomorrow": "Nesër",
   "calendar.day.header": "{weekday}, {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "Po merret programi…",
   "calendar.state.failed": "Programi nuk u ngarkua dot",
   "calendar.empty.mine": "Asnjë episod i ri në 30 ditët e ardhshme",
-  "calendar.empty.all": "Asnjë episod i ri në 30 ditët e ardhshme",
+  "calendar.empty.show": "Asnjë episod i ardhshëm i njoftuar",
+  "calendar.show.title": "Episodet e ardhshme",
   "calendar.show.next": "Episodi tjetër: {day}"
 }

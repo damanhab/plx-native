@@ -54,6 +54,8 @@ pub const ELEM_GO_TO_SHOW: u32 = 8;
 pub const ELEM_MORE: u32 = 9;
 /// The Audio & Subtitles disc: opens the picker for the tracks the page's Play starts with (#1532).
 pub const ELEM_AUDIO_SUBTITLES: u32 = 10;
+/// The calendar disc: the show's upcoming episodes.
+pub const ELEM_UPCOMING: u32 = 11;
 
 /// The hero's one focus group. Local to this screen — nothing outside `screens::detail` ever names
 /// it — so, like `screens::profiles`'s `ROSTER_GROUP`/`FOOTER_GROUP`, any small integer would do;
@@ -115,7 +117,8 @@ pub fn face(ctl: HeroCtl) -> Option<(plx_ui::icons::Icon, &'static CStr)> {
         HeroCtl::Version => Some((VERSION_ICON, select_version_label())),
         HeroCtl::GoToShow => Some((GO_TO_SHOW_ICON, go_to_show_label())),
         HeroCtl::AudioSubtitles => Some((Icon::Audio, audio_subtitles_label())),
-        HeroCtl::Play | HeroCtl::Alt | HeroCtl::More | HeroCtl::Watchlist | HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => None,
+        HeroCtl::Play | HeroCtl::Alt | HeroCtl::More | HeroCtl::Watchlist | HeroCtl::MarkWatched | HeroCtl::MarkUnwatched
+        | HeroCtl::Upcoming => None,
     }
 }
 
@@ -149,6 +152,9 @@ pub enum HeroCtl {
     /// The Audio & Subtitles disc, present wherever the page has tracks to show
     /// (`MetadataView::preplay_tracks`); it opens the picker (`screens::preplay_panel`)
     AudioSubtitles,
+    /// The calendar disc, present only on a show with episodes announced: it opens their list
+    /// (`screens::calendar`). Icon only, like the bookmark: it never unfurls.
+    Upcoming,
     /// The remaining item actions, through the shared item menu.
     More,
 }
@@ -167,10 +173,11 @@ impl HeroCtl {
             HeroCtl::GoToShow => ELEM_GO_TO_SHOW,
             HeroCtl::Version => ELEM_VERSION,
             HeroCtl::AudioSubtitles => ELEM_AUDIO_SUBTITLES,
+            HeroCtl::Upcoming => ELEM_UPCOMING,
             HeroCtl::More => ELEM_MORE,
         }
     }
-    /// The inverse of [`elem`](Self::elem) — `None` for any `u32` outside the ten identities
+    /// The inverse of [`elem`](Self::elem) — `None` for any `u32` outside the identities
     /// above, which is every elem a NON-hero group can mint (the completed sections use
     /// their own disjoint range, per the module doc).
     pub fn of_elem(e: u32) -> Option<Self> {
@@ -185,6 +192,7 @@ impl HeroCtl {
             ELEM_GO_TO_SHOW => Some(HeroCtl::GoToShow),
             ELEM_VERSION => Some(HeroCtl::Version),
             ELEM_AUDIO_SUBTITLES => Some(HeroCtl::AudioSubtitles),
+            ELEM_UPCOMING => Some(HeroCtl::Upcoming),
             ELEM_MORE => Some(HeroCtl::More),
             _ => None,
         }
@@ -227,13 +235,14 @@ impl HeroCtl {
             HeroCtl::GoToShow => "go_to_show",
             HeroCtl::Version => "version",
             HeroCtl::AudioSubtitles => "audio_subtitles",
+            HeroCtl::Upcoming => "upcoming",
             HeroCtl::More => "more",
         }
     }
     /// The inverse of [`a11y_name`](Self::a11y_name): the control a word names, whether the row
     /// shows it or not (the caller checks that).
     pub fn of_a11y_name(word: &str) -> Option<Self> {
-        const ALL: [HeroCtl; 11] = [
+        const ALL: [HeroCtl; 12] = [
             HeroCtl::Play,
             HeroCtl::Restart,
             HeroCtl::Trailer,
@@ -244,6 +253,7 @@ impl HeroCtl {
             HeroCtl::GoToShow,
             HeroCtl::Version,
             HeroCtl::AudioSubtitles,
+            HeroCtl::Upcoming,
             HeroCtl::More,
         ];
         ALL.into_iter().find(|ctl| ctl.a11y_name() == word)
@@ -274,6 +284,9 @@ pub struct HeroSet {
     pub tracks: bool,
     pub restart: bool,
     pub trailer: bool,
+    /// the show has episodes announced — the calendar disc exists only then. Like *Also available* it
+    /// lands after the page and never counts toward [`ROUND_SLOTS`]
+    pub upcoming: bool,
     pub alt: bool,
     pub mark: PosterMark,
 }
@@ -365,6 +378,10 @@ pub fn hero_ctls(set: HeroSet) -> ([HeroCtl; MAX_CTLS], usize) {
     }
     if !moved.is_empty() || set.delete || set.play_trailer {
         v[n] = HeroCtl::More;
+        n += 1;
+    }
+    if set.upcoming {
+        v[n] = HeroCtl::Upcoming;
         n += 1;
     }
     if set.alt {
@@ -595,7 +612,7 @@ pub const fn disc_slot(ctl: HeroCtl) -> Option<usize> {
         HeroCtl::Version => Some(3),
         HeroCtl::GoToShow => Some(4),
         HeroCtl::AudioSubtitles => Some(5),
-        HeroCtl::Play | HeroCtl::Alt | HeroCtl::Watchlist | HeroCtl::More => None,
+        HeroCtl::Play | HeroCtl::Alt | HeroCtl::Watchlist | HeroCtl::Upcoming | HeroCtl::More => None,
     }
 }
 
@@ -660,7 +677,7 @@ fn control_widths(set: HeroSet, cw: HeroWidths) -> ([f32; MAX_CTLS], usize) {
             HeroCtl::Play => cw.pill,
             HeroCtl::Alt => cw.alt,
             // no verb to unfurl: a circle at every instant
-            HeroCtl::Watchlist | HeroCtl::More => CD,
+            HeroCtl::Watchlist | HeroCtl::Upcoming | HeroCtl::More => CD,
             disc => cw.disc[disc_slot(*disc).expect("every other control is a disc")],
         };
     }
@@ -1109,7 +1126,7 @@ pub fn draw_facts(
     let credit = plx_ui::fmt::shared_by(&d.source()).unwrap_or_default();
     let column = Rect::new(plx_ui::consts::MARGIN_X, y, FACTS_R - plx_ui::consts::MARGIN_X, theme::hero::FACTS_H);
     // A show says when its next episode airs, where the line has room for everything else too.
-    if let Some(next) = calendar.next_episode(d.sid, &d.rk) {
+    if let Some(next) = calendar.upcoming(d.sid, &d.rk).iter().find(|row| !row.on_plex) {
         let next = plx_os::i18n::msg::calendar_show_next(&plx_appkit::calendar_day::day_label(next.day, calendar.today));
         let with_next = if extent.is_empty() { next } else { format!("{extent} \u{b7} {next}") };
         let whole = facts_flow(&[date.as_str(), with_next.as_str()], &credit,
@@ -1228,6 +1245,7 @@ mod tests {
 
     fn set_full(restart: bool, alt: bool, mark: PosterMark, trailer: bool) -> HeroSet {
         HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -1453,7 +1471,7 @@ mod tests {
                         let widths: Vec<f32> = controls[..n].iter().map(|ctl| match ctl {
                             HeroCtl::Play => cw.pill,
                             HeroCtl::Alt => cw.alt,
-                            HeroCtl::Watchlist | HeroCtl::More => CD,
+                            HeroCtl::Watchlist | HeroCtl::Upcoming | HeroCtl::More => CD,
                             disc => cw.disc[disc_slot(*disc).unwrap()],
                         }).collect();
                         for i in 0..=n + 1 {
@@ -1715,6 +1733,7 @@ mod tests {
     #[test]
     fn restart_and_the_watch_tail_are_independent() {
         let set = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -1736,6 +1755,7 @@ mod tests {
     #[test]
     fn the_actions_row_grows_an_also_available_control_only_for_a_second_source() {
         let without = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -1764,6 +1784,7 @@ mod tests {
         for alt in [false, true] {
             for trailer in [false, true] {
                 let set = HeroSet {
+                    upcoming: false,
                     delete: false,
                     play_trailer: false,
                     watchlist: true,
@@ -1902,6 +1923,7 @@ mod tests {
     #[test]
     fn hero_indices_mean_different_actions_in_the_two_control_sets() {
         let compact = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -1914,6 +1936,7 @@ mod tests {
             mark: PosterMark::None,
         };
         let wide = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -1936,6 +1959,7 @@ mod tests {
     #[test]
     fn the_actions_row_accumulates_around_a_variable_width_control() {
         let set = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -2024,6 +2048,7 @@ mod tests {
         let measure = plx_base::fontcov::advances::ShippedMeasure;
         // Go to Show belongs to an episode page; the on-deck More disc is absent there.
         let wide = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -2059,6 +2084,7 @@ mod tests {
     fn the_real_verbs_all_fit_the_widest_row() {
         let measure = plx_ui::fixture::FixtureMeasure;
         let wide = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -2088,6 +2114,7 @@ mod tests {
         );
 
         let roomy = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -2120,6 +2147,7 @@ mod tests {
     #[test]
     fn a_verb_that_does_not_fit_is_dropped_whole() {
         let set = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -2165,6 +2193,7 @@ mod tests {
     #[test]
     fn the_widest_action_row_clears_the_people_column() {
         let set = HeroSet {
+            upcoming: false,
             delete: false,
             play_trailer: false,
             watchlist: true,
@@ -2474,7 +2503,7 @@ mod tests {
             for version in [false, true] {
               for tracks in [false, true] {
                 for mark in [PosterMark::None, PosterMark::InProgress, PosterMark::Watched] {
-                    let set = HeroSet { delete: false, play_trailer: false, watchlist: false, version, tracks, restart, trailer: false, alt: false, mark, go_show: true };
+                    let set = HeroSet { upcoming: false, delete: false, play_trailer: false, watchlist: false, version, tracks, restart, trailer: false, alt: false, mark, go_show: true };
                     for language in SHIPPED {
                         let _guard = language_on_this_thread_for_test(language);
                         let mut unfurl = [0.0; DISCS];
@@ -2503,7 +2532,7 @@ mod tests {
                 if restart && version {
                     continue;
                 }
-                let set = HeroSet { delete: false, play_trailer: false, watchlist: false, version, tracks: true, restart, trailer: false, alt: false, mark: PosterMark::None, go_show: false };
+                let set = HeroSet { upcoming: false, delete: false, play_trailer: false, watchlist: false, version, tracks: true, restart, trailer: false, alt: false, mark: PosterMark::None, go_show: false };
                 for language in SHIPPED {
                     let _guard = language_on_this_thread_for_test(language);
                     let mut unfurl = [0.0; DISCS];

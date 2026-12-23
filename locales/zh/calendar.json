@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "日历",
   "calendar.page.copy": "播出日期来自 TVmaze.com",
-  "calendar.scope.mine": "我的剧集",
-  "calendar.scope.all": "全部剧集",
   "calendar.day.today": "今天",
   "calendar.day.tomorrow": "明天",
   "calendar.day.header": "{date} {weekday}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "正在获取播出时间表…",
   "calendar.state.failed": "无法加载播出时间表",
   "calendar.empty.mine": "未来 30 天没有新剧集",
-  "calendar.empty.all": "未来 30 天没有新剧集",
+  "calendar.empty.show": "暂无已公布的新剧集",
+  "calendar.show.title": "即将播出的剧集",
   "calendar.show.next": "下一集：{day}"
 }

@@ -1433,8 +1433,8 @@ pub enum ContentReq {
     Push(ContentArg),
     Present(ContentArg),
     Back,
-    /// The calendar page's My shows / All shows choice.
-    CalendarScope(plx_data::calendar::Scope),
+    /// The upcoming episodes of the show whose page asks (`screens::calendar::KIND_SHOW`).
+    ShowCalendar,
     Play { play: PlayIntent, resume_ns: i64 },
     /// **The viewer selected a version** of the item `(sid, rk)` on the Select Version list: the app
     /// remembers it for the profile (`route::choose_version`), which is what Resume, Play and the
@@ -3138,7 +3138,8 @@ where
                 Family::FirstRunConsent,
                 SettingsPage::ConsentStage(*stage),
             )),
-            AppArg::Extension(crate::calendar::KIND) => Box::new(crate::calendar::CalendarScreen::new(entry, cx)),
+            AppArg::Extension(kind @ (crate::calendar::KIND | crate::calendar::KIND_SHOW)) =>
+                Box::new(crate::calendar::CalendarScreen::new(entry, *kind == crate::calendar::KIND_SHOW, cx)),
             AppArg::Extension(_) => Box::new(InertExtensionScreen),
         }
     }

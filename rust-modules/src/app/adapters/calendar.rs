@@ -1,54 +1,62 @@
 //! Runner for the calendar of upcoming episodes ([`plx_data::calendar`]).
 //!
-//! Once a day one worker downloads the public schedule ([`FEED`]), reduces it and keeps the compact
-//! copy on disk; a few times a day, and when the page is opened, it asks every server which shows it
-//! holds. What it builds from the two lands on the frame thread as one new [`CalendarView`].
-//! Nothing about the viewer leaves the house: the download names no show and no account.
+//! It asks each server which shows the viewer has watched, and TVmaze about those shows and the
+//! Watchlist's, one at a time. An answer is kept on disk and stands for about a week, so a normal day
+//! asks about a few shows or none. A show whose page is opened goes first. What is known lands on the
+//! frame thread as one new [`CalendarView`]. A question names a show, never the viewer or an account.
 //!
-//! One worker at a time. Nothing is downloaded while a film is playing.
+//! One worker at a time, a few shows per turn. Nothing is asked while a film is playing.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use plx_data::calendar::{
-    self, CalendarView, Library, LibraryShow, Schedule, Scope, Status, Wished, FEED_BYTE_LIMIT, STORED_BYTE_LIMIT,
+    self, Book, CalendarView, Clock, Entry, Held, LibraryShow, Row, ShowView, Status, Want, Wished, ANSWER_BYTE_LIMIT,
+    STORED_BYTE_LIMIT,
 };
-use plx_plex::plex::ServerId;
+use plx_plex::plex::{Client, ServerId};
 
 use super::install_files;
 
-pub(crate) const FEED: &str = "https://api.tvmaze.com/schedule/full";
-pub(crate) const SCHEDULE_FILE_NAME: &str = "calendar.json";
-pub(crate) const SCOPE_FILE_NAME: &str = "calendar-scope";
-const SCOPE_BYTE_LIMIT: usize = 16;
+pub(crate) const BOOK_FILE_NAME: &str = "calendar.json";
 
-/// The source publishes a new schedule once a day.
-const SCHEDULE_AGE_S: i64 = 20 * 3_600;
-/// The libraries are read again this often in the background, and this often for an open page.
+/// The watched shows are read again this often in the background, and this often for an open page.
 const LIBRARY_AGE_S: i64 = 6 * 3_600;
 const LIBRARY_AGE_OPEN_S: i64 = 10 * 60;
 /// After a failure: the wait in the background, and for an open page.
 const RETRY_S: i64 = 15 * 60;
 const RETRY_OPEN_S: i64 = 60;
-/// The first run waits this long, so a boot's own requests come first; opening the page does not wait.
+/// The first run waits this long, so a boot's own requests come first; an open page does not wait.
 const BOOT_WAIT_MS: u32 = 20_000;
 /// How often the frame looks for something to do.
 const LOOK_EVERY_MS: u32 = 500;
 
-const PAGE: i64 = 400;
-/// The newest episodes read per library, to know which of the coming days' are already there.
+/// Shows asked about in one turn of the worker; the next turn follows at once while more are owed.
+const TURN: usize = 8;
+/// The source allows 20 questions in 10 seconds.
+const PAUSE: Duration = Duration::from_millis(500);
+const PAGE: i64 = 100;
+/// The newest episodes read per library, to know which of today's are already there.
 const NEWEST: i64 = 200;
 
 /// What the frame knows, for one look.
 pub(crate) struct Now {
     pub ms: u32,
-    pub unix_s: i64,
-    pub utc_offset_s: i32,
+    pub clock: Clock,
     /// The calendar is the page on screen.
     pub open: bool,
     pub main_ui: bool,
     pub playing: bool,
+}
+
+/// The show whose page is open.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShowRef {
+    pub sid: ServerId,
+    pub rk: String,
 }
 
 /// Whose shows: another profile or another set of servers starts over.
@@ -61,27 +69,37 @@ pub(crate) struct Household {
 }
 
 struct Job {
-    schedule: Option<Arc<Schedule>>,
-    download: bool,
-    library: Option<Arc<Library>>,
+    /// Only this show: its page is waiting.
+    show: Option<ShowRef>,
+    book: Arc<Book>,
+    library: Option<Arc<Vec<LibraryShow>>>,
     scan: bool,
     who: Household,
     dirs: Vec<PathBuf>,
     read_disk: bool,
-    unix_s: i64,
-    utc_offset_s: i32,
+    clock: Clock,
+    hurry: Arc<AtomicBool>,
 }
 
 struct Landed {
     who: Household,
-    schedule: Option<Arc<Schedule>>,
-    download_failed: bool,
-    library: Option<Arc<Library>>,
-    scanned: bool,
-    scan_failed: bool,
-    scope: Option<Scope>,
-    rows: Option<Vec<calendar::Row>>,
-    unix_s: i64,
+    book: Arc<Book>,
+    clock: Clock,
+    failed: bool,
+    what: What,
+}
+
+enum What {
+    Show { show: ShowRef, rows: Vec<Row> },
+    /// `library`: `None` when no server answered and none had before. `owed`: more shows to ask about.
+    Everything { library: Option<Arc<Vec<LibraryShow>>>, scanned: bool, owed: bool, rows: Vec<Row> },
+}
+
+/// What the published rows were built for.
+#[derive(Clone, PartialEq)]
+struct Built {
+    who: Household,
+    today: i64,
     utc_offset_s: i32,
 }
 
@@ -89,21 +107,21 @@ pub(crate) struct CalendarDriver {
     disabled: bool,
     dirs: Vec<PathBuf>,
     slot: Option<Receiver<Landed>>,
-    schedule: Option<Arc<Schedule>>,
-    library: Option<Arc<Library>>,
-    library_at: i64,
+    /// Raised to end the worker's turn early: a show page is waiting.
+    hurry: Arc<AtomicBool>,
+    book: Arc<Book>,
     read_disk: bool,
+    library: Option<Arc<Vec<LibraryShow>>>,
+    library_at: i64,
+    owed: bool,
     failed_at: Option<i64>,
-    /// The household and the day the published rows were built for.
-    built: Option<(Household, i64, i32)>,
+    built: Option<Built>,
+    /// The open show page's show, and when it was last looked up, with whether that failed.
+    show: Option<ShowRef>,
+    show_at: Option<(i64, bool)>,
     looked_ms: Option<u32>,
     first_ms: Option<u32>,
-    scope_chosen: bool,
     view: Arc<CalendarView>,
-}
-
-fn day(unix_s: i64, utc_offset_s: i32) -> i64 {
-    (unix_s + i64::from(utc_offset_s)).div_euclid(86_400)
 }
 
 impl CalendarDriver {
@@ -114,9 +132,9 @@ impl CalendarDriver {
     /// Inert, for controlled hosts and tests: no IO, and a page that says it is loading.
     pub(crate) fn disabled() -> Self {
         Self {
-            disabled: true, dirs: Vec::new(), slot: None, schedule: None, library: None, library_at: 0,
-            read_disk: true, failed_at: None, built: None, looked_ms: None, first_ms: None, scope_chosen: false,
-            view: Arc::default(),
+            disabled: true, dirs: Vec::new(), slot: None, hurry: Arc::default(), book: Arc::default(), read_disk: true,
+            library: None, library_at: 0, owed: false, failed_at: None, built: None, show: None, show_at: None,
+            looked_ms: None, first_ms: None, view: Arc::default(),
         }
     }
 
@@ -129,21 +147,10 @@ impl CalendarDriver {
         self.view = Arc::new(next);
     }
 
-    /// The page's My shows / All shows choice, kept for the next visit.
-    pub(crate) fn set_scope(&mut self, scope: Scope) {
-        self.scope_chosen = true;
-        if self.view.scope == scope { return; }
-        self.publish(|view| view.scope = scope);
-        if self.disabled { return; }
-        let dirs = self.dirs.clone();
-        plx_base::task::spawn_small("calendar-scope", move || {
-            write_first(&dirs, SCOPE_FILE_NAME, if scope == Scope::All { b"all" } else { b"mine" });
-        });
-    }
-
     /// "Delete all local data": forget everything held; the files go with the app's sweep.
     pub(crate) fn erased(&mut self) {
         let revision = self.view.revision + 1;
+        self.hurry.store(true, Ordering::Relaxed);
         let (disabled, dirs) = (self.disabled, std::mem::take(&mut self.dirs));
         *self = Self { disabled, dirs, view: Arc::new(CalendarView { revision, ..Default::default() }), ..Self::disabled() };
     }
@@ -156,30 +163,43 @@ impl CalendarDriver {
         due
     }
 
+    /// The show page now open; `None` keeps the last one, whose own calendar can be the page on top.
+    pub(crate) fn note_show(&mut self, show: Option<ShowRef>) {
+        let Some(show) = show else { return };
+        if self.show.as_ref() == Some(&show) { return; }
+        self.show = Some(show);
+        self.show_at = None;
+        if self.view.show.is_some() { self.publish(|view| view.show = None); }
+    }
+
     pub(crate) fn look(&mut self, now: &Now, who: Household) {
         self.land(&who);
-        if self.slot.is_some() { return; }
+        let show = self.show.clone().filter(|_| self.show_at.is_none_or(|(at, failed)| {
+            failed && !(0..RETRY_OPEN_S).contains(&(now.clock.unix_s - at))
+        }));
+        if self.slot.is_some() {
+            if show.is_some() { self.hurry.store(true, Ordering::Relaxed); }
+            return;
+        }
         let first = *self.first_ms.get_or_insert(now.ms);
         if who.servers.is_empty() || !now.main_ui || now.playing { return; }
-        if !now.open && now.ms.wrapping_sub(first) < BOOT_WAIT_MS { return; }
-        let wait = if now.open { RETRY_OPEN_S } else { RETRY_S };
-        if self.failed_at.is_some_and(|at| (0..wait).contains(&(now.unix_s - at))) { return; }
-
-        let old = |at: i64, age: i64| !(0..age).contains(&(now.unix_s - at));
-        let same_seat = self.built.as_ref().is_some_and(|(b, ..)| b.profile == who.profile && b.servers == who.servers);
-        let download = self.schedule.as_ref().is_none_or(|s| old(s.fetched_at, SCHEDULE_AGE_S));
-        let scan = !same_seat || self.library.is_none()
-            || old(self.library_at, if now.open { LIBRARY_AGE_OPEN_S } else { LIBRARY_AGE_S });
-        let today = day(now.unix_s, now.utc_offset_s);
-        let current = self.built.as_ref()
-            .is_some_and(|(b, at, offset)| *b == who && *at == today && *offset == now.utc_offset_s);
-        if !download && !scan && current { return; }
-
+        let same_seat = self.built.as_ref().is_some_and(|b| b.who.profile == who.profile && b.who.servers == who.servers);
+        let mut scan = false;
+        if show.is_none() {
+            if !now.open && now.ms.wrapping_sub(first) < BOOT_WAIT_MS { return; }
+            let since = |at: i64, age: i64| (0..age).contains(&(now.clock.unix_s - at));
+            if self.failed_at.is_some_and(|at| since(at, if now.open { RETRY_OPEN_S } else { RETRY_S })) { return; }
+            scan = !same_seat || self.library.is_none()
+                || !since(self.library_at, if now.open { LIBRARY_AGE_OPEN_S } else { LIBRARY_AGE_S });
+            let current = self.built.as_ref().is_some_and(|b| {
+                b.who == who && b.today == now.clock.today() && b.utc_offset_s == now.clock.utc_offset_s
+            });
+            if !scan && !self.owed && current { return; }
+        }
+        self.hurry = Arc::default();
         let job = Job {
-            schedule: self.schedule.clone(), download,
-            library: self.library.clone().filter(|_| same_seat), scan,
-            who, dirs: self.dirs.clone(), read_disk: self.read_disk,
-            unix_s: now.unix_s, utc_offset_s: now.utc_offset_s,
+            show, book: self.book.clone(), library: self.library.clone().filter(|_| same_seat), scan, who,
+            dirs: self.dirs.clone(), read_disk: self.read_disk, clock: now.clock, hurry: self.hurry.clone(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         if plx_base::task::spawn_small("calendar", move || {
@@ -188,7 +208,7 @@ impl CalendarDriver {
         }) {
             self.slot = Some(rx);
         } else {
-            self.failed_at = Some(now.unix_s);
+            self.failed_at = Some(now.clock.unix_s);
         }
     }
 
@@ -201,186 +221,254 @@ impl CalendarDriver {
         };
         self.slot = None;
         self.read_disk = false;
-        self.schedule = landed.schedule;
-        if !self.scope_chosen {
-            if let Some(scope) = landed.scope.filter(|s| *s != self.view.scope) {
-                self.publish(|view| view.scope = scope);
-            }
-        }
-        self.failed_at = (landed.download_failed || landed.scan_failed).then_some(landed.unix_s);
-        // The profile or the servers changed while the worker ran: its answer is somebody else's.
-        if landed.who.profile != who.profile || landed.who.servers != who.servers {
-            self.library = None;
-            self.built = None;
-            self.publish(|view| { view.rows = Arc::default(); view.status = Status::Loading; });
-            return;
-        }
-        self.library = landed.library;
-        if landed.scanned { self.library_at = landed.unix_s; }
-        match landed.rows {
-            Some(rows) => {
-                let today = day(landed.unix_s, landed.utc_offset_s);
-                let art_server = landed.who.art_server;
-                self.built = Some((landed.who, today, landed.utc_offset_s));
+        self.book = landed.book;
+        let clock = landed.clock;
+        match landed.what {
+            What::Show { show, rows } => {
+                // Another show's page was opened meanwhile: this answer waits in the book.
+                if self.show.as_ref() != Some(&show) { return; }
+                self.show_at = Some((clock.unix_s, landed.failed));
                 self.publish(|view| {
-                    view.status = Status::Ready;
-                    view.today = today;
-                    view.utc_offset_s = landed.utc_offset_s;
+                    view.today = clock.today();
+                    view.utc_offset_s = clock.utc_offset_s;
+                    view.show = Some(Arc::new(ShowView { sid: show.sid, rk: show.rk, rows }));
+                });
+            }
+            What::Everything { library, scanned, owed, rows } => {
+                self.failed_at = landed.failed.then_some(clock.unix_s);
+                // The profile or the servers changed while the worker ran: its answer is somebody else's.
+                if landed.who.profile != who.profile || landed.who.servers != who.servers {
+                    self.library = None;
+                    self.built = None;
+                    self.publish(|view| { view.rows = Arc::default(); view.status = Status::Loading; });
+                    return;
+                }
+                self.library = library;
+                self.owed = owed;
+                if scanned { self.library_at = clock.unix_s; }
+                let status = match (rows.is_empty(), landed.failed, owed) {
+                    (true, true, _) => Status::Failed,
+                    (true, false, true) => Status::Loading,
+                    _ => Status::Ready,
+                };
+                let art_server = landed.who.art_server;
+                self.built = Some(Built { who: landed.who, today: clock.today(), utc_offset_s: clock.utc_offset_s });
+                self.publish(|view| {
+                    view.status = status;
+                    view.today = clock.today();
+                    view.utc_offset_s = clock.utc_offset_s;
                     view.art_server = art_server;
                     view.rows = Arc::new(rows);
                 });
             }
-            None => self.publish(|view| {
-                view.status = Status::Failed;
-                view.rows = Arc::default();
-            }),
         }
     }
 }
 
 fn run(job: Job) -> Landed {
-    plx_base::eventlog::log(&format!("calendar: refresh download={} scan={}", job.download, job.scan));
-    let mut schedule = job.schedule;
-    let mut scope = None;
+    let mut book = job.book.clone();
     if job.read_disk {
-        schedule = schedule.or_else(|| read_schedule(&job.dirs).map(Arc::new));
-        scope = read_scope(&job.dirs);
+        if let Some(saved) = read_book(&job.dirs) { book = Arc::new(saved); }
     }
-    // A copy just read from disk may be today's already.
-    let fresh = schedule.as_ref().is_some_and(|s| (0..SCHEDULE_AGE_S).contains(&(job.unix_s - s.fetched_at)));
-    let mut download_failed = false;
-    if job.download && !fresh {
-        match download(job.unix_s) {
-            Some(new) => {
-                write_first(&job.dirs, SCHEDULE_FILE_NAME, &new.to_json());
-                schedule = Some(Arc::new(new));
-            }
-            None => download_failed = true,
-        }
-    }
-    let mut library = job.library;
-    let mut scan_failed = false;
-    if job.scan {
-        match scan(&job.who.servers) {
-            Some(new) => library = Some(Arc::new(new)),
-            None => scan_failed = true,
-        }
-    }
-    let rows = match (&schedule, &library) {
-        (Some(schedule), Some(library)) =>
-            Some(calendar::build(schedule, library, &job.who.wished, job.unix_s, job.utc_offset_s)),
-        _ => None,
+    let mut asked = 0;
+    let (failed, what) = match &job.show {
+        Some(show) => run_show(&job, show, &mut book, &mut asked),
+        None => run_everything(&job, &mut book, &mut asked),
+    };
+    if asked > 0 { write_book(&job.dirs, &book); }
+    let (kind, rows) = match &what {
+        What::Show { rows, .. } => ("show", rows.len()),
+        What::Everything { rows, .. } => ("everything", rows.len()),
     };
     plx_base::eventlog::log(&format!(
-        "calendar: schedule={} download={} shows={} rows={}",
-        schedule.as_ref().map_or(0, |s| s.airings.len()),
-        if !job.download || fresh { "kept" } else if download_failed { "failed" } else { "new" },
-        library.as_ref().map_or(0, |l| l.shows.len()),
-        rows.as_ref().map_or(0, Vec::len),
+        "calendar: turn={kind} scan={} asked={asked} known={} rows={rows} failed={failed}", job.scan, book.entries.len(),
     ));
-    Landed {
-        who: job.who, schedule, download_failed, library, scanned: job.scan && !scan_failed, scan_failed, scope, rows,
-        unix_s: job.unix_s, utc_offset_s: job.utc_offset_s,
-    }
+    Landed { who: job.who, book, clock: job.clock, failed, what }
 }
 
-fn download(unix_s: i64) -> Option<Schedule> {
-    match plx_net::net::https_get_public_bulk(FEED, FEED_BYTE_LIMIT) {
-        Ok(reply) if reply.status == 200 => Schedule::parse(&reply.body, unix_s),
+fn run_show(job: &Job, show: &ShowRef, book: &mut Arc<Book>, asked: &mut usize) -> (bool, What) {
+    let answer = |rows| What::Show { show: show.clone(), rows };
+    let known = job.library.iter().flat_map(|l| l.iter()).find(|s| s.sid == show.sid && s.rk == show.rk).cloned();
+    let client = plx_plex::plex::client_for(show.sid);
+    let Some(item) = known.or_else(|| Some(library_show(show.sid, client?.metadata_background(&show.rk)?))) else {
+        return (true, answer(Vec::new()));
+    };
+    let mut failed = false;
+    if book.owes(&item.want, job.clock.unix_s, true) {
+        *asked += 1;
+        failed = !ask(book, &item.want, job.clock.unix_s);
+    }
+    let mut rows = calendar::build_show(book, &item, &Held::new(), job.clock);
+    if rows.iter().any(|row| row.aired) {
+        rows = calendar::build_show(book, &item, &held(&[show.sid]), job.clock);
+    }
+    (failed, answer(rows))
+}
+
+fn run_everything(job: &Job, book: &mut Arc<Book>, asked: &mut usize) -> (bool, What) {
+    let mut library = job.library.clone();
+    let mut scanned = false;
+    if job.scan {
+        if let Some(new) = watched(&job.who.servers) {
+            library = Some(Arc::new(new));
+            scanned = true;
+        }
+    }
+    let mut failed = job.scan && !scanned;
+    let shows: &[LibraryShow] = library.as_ref().map_or(&[], |l| l);
+    let now = job.clock.unix_s;
+    let wants = calendar::wants(shows, &job.who.wished);
+    let mut owed = false;
+    for want in wants.iter().filter(|want| job.book.owes(want, now, false)) {
+        // The book from disk can know it already.
+        if !book.owes(want, now, false) { continue; }
+        if *asked == TURN || job.hurry.load(Ordering::Relaxed) { owed = true; break; }
+        if *asked > 0 { std::thread::sleep(PAUSE); }
+        *asked += 1;
+        if !ask(book, want, now) { failed = true; owed = true; break; }
+    }
+    let mut rows = calendar::build(book, shows, &job.who.wished, &Held::new(), job.clock);
+    // What the servers hold matters only for an episode that is out, and is asked once all are known.
+    if !owed && rows.iter().any(|row| row.aired) {
+        rows = calendar::build(book, shows, &job.who.wished, &held(&job.who.servers), job.clock);
+    }
+    (failed, What::Everything { library, scanned, owed, rows })
+}
+
+/// Ask about one show and keep the answer. `false`: the source could not be reached, ask again later.
+fn ask(book: &mut Arc<Book>, want: &Want, now: i64) -> bool {
+    let mut found = None;
+    for question in want.asks(book.get(want)) {
+        match get(question.url()) {
+            Answer::Body(body) => found = want.read(&question, &body),
+            Answer::Nothing => {}
+            Answer::Failed => return false,
+        }
+        if found.is_some() { break; }
+    }
+    let mut entry = Entry { asked_at: now, ..Default::default() };
+    if let Some((show, next)) = found {
+        if next {
+            match get(&calendar::episodes_url(&show)) {
+                Answer::Body(body) => entry.airings = calendar::read_airings(&body, now).unwrap_or_default(),
+                Answer::Nothing => {}
+                Answer::Failed => return false,
+            }
+        }
+        entry.show = Some(show);
+    }
+    Arc::make_mut(book).put(want, entry);
+    true
+}
+
+enum Answer {
+    Body(Vec<u8>),
+    /// The source answered that it has none, or with more than can be read.
+    Nothing,
+    Failed,
+}
+
+fn get(url: &str) -> Answer {
+    match plx_net::net::https_get_public_bulk(url, ANSWER_BYTE_LIMIT) {
+        Ok(reply) if reply.status == 200 => Answer::Body(reply.body),
+        Ok(reply) if reply.status == 404 => Answer::Nothing,
         Ok(reply) => {
-            plx_base::eventlog::log(&format!("calendar: the schedule answered status={}", reply.status));
-            None
+            plx_base::eventlog::log(&format!("calendar: the source answered status={}", reply.status));
+            Answer::Failed
         }
+        Err(failure) if failure.too_large() => Answer::Nothing,
         Err(failure) => {
-            plx_base::eventlog::log(&format!("calendar: the schedule did not arrive cause={:?}", failure.cause));
-            None
+            plx_base::eventlog::log(&format!("calendar: the source did not answer cause={:?}", failure.cause));
+            Answer::Failed
         }
     }
 }
 
-/// Every show of every server that answers. `None`: none did.
-fn scan(servers: &[ServerId]) -> Option<Library> {
-    let mut out = Library::default();
-    let mut answered = false;
+fn library_show(sid: ServerId, item: plx_plex::plex::Metadata) -> LibraryShow {
+    let ids = plx_plex::plex::CatalogIds::of(&item);
+    LibraryShow {
+        sid,
+        want: Want { tvdb: ids.tvdb, imdb: ids.imdb, title: item.title, year: i32::try_from(item.year).unwrap_or(0) },
+        rk: item.rating_key,
+        guid: item.guid,
+        thumb: item.thumb,
+    }
+}
+
+/// Every TV library of every server that answers. `None`: none did.
+fn tv_libraries(servers: &[ServerId], mut each: impl FnMut(&Client, ServerId, i64)) -> Option<()> {
+    let mut answered = None;
     for &sid in servers {
         let Some(client) = plx_plex::plex::client_for(sid) else { continue };
         let Some(sections) = client.sections() else { continue };
-        answered = true;
+        answered = Some(());
         for section in sections.directory.iter().filter(|d| d.kind == "show") {
-            let Ok(section_key) = section.key.parse::<i64>() else { continue };
-            scan_section(client, sid, section_key, &mut out);
+            if let Ok(key) = section.key.parse() { each(client, sid, key); }
         }
     }
-    answered.then_some(out)
+    answered
 }
 
-fn scan_section(client: &plx_plex::plex::Client, sid: ServerId, section_key: i64, out: &mut Library) {
-    let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
-    let shows = [pair("type", "2"), pair("includeGuids", "1")];
-    let mut start = 0;
-    loop {
+fn pair(k: &str, v: &str) -> (String, String) { (k.to_owned(), v.to_owned()) }
+
+/// The shows the viewer has watched some of, the most recent first. The servers sort by that, so only
+/// the watched ones are read, however many the libraries hold.
+fn watched(servers: &[ServerId]) -> Option<Vec<LibraryShow>> {
+    let mut found: Vec<(i64, LibraryShow)> = Vec::new();
+    let filters = [pair("type", "2"), pair("includeGuids", "1")];
+    tv_libraries(servers, |client, sid, section_key| {
+        let mut start = 0;
+        loop {
+            let query = plx_plex::plex::SectionQuery {
+                section_key, sort: "lastViewedAt:desc", filters: &filters, start, size: PAGE, include_meta: false,
+            };
+            let Some(page) = client.section_items_query(&query) else { return };
+            let got = page.metadata.len() as i64;
+            let all_viewed = page.metadata.last().is_some_and(|item| item.last_viewed_at > 0);
+            found.extend(page.metadata.into_iter()
+                .filter(|item| item.last_viewed_at > 0 && item.viewed_leaf_count > 0)
+                .map(|item| (item.last_viewed_at, library_show(sid, item))));
+            start += got;
+            if got < PAGE || !all_viewed { return; }
+        }
+    })?;
+    found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    Some(found.into_iter().map(|(_, show)| show).collect())
+}
+
+/// The newest episodes on these servers.
+fn held(servers: &[ServerId]) -> Held {
+    let mut out = Held::new();
+    let filters = [pair("type", "4")];
+    let number = |n: i64| i32::try_from(n).unwrap_or(0);
+    tv_libraries(servers, |client, sid, section_key| {
         let query = plx_plex::plex::SectionQuery {
-            section_key, sort: "titleSort", filters: &shows, start, size: PAGE, include_meta: false,
+            section_key, sort: "originallyAvailableAt:desc", filters: &filters, start: 0, size: NEWEST, include_meta: false,
         };
-        let Some(page) = client.section_items_query(&query) else { return };
-        let got = page.metadata.len() as i64;
-        for item in page.metadata {
-            let ids = plx_plex::plex::CatalogIds::of(&item);
-            out.shows.push(LibraryShow {
-                sid,
-                tvdb: ids.tvdb,
-                imdb: ids.imdb,
-                year: i32::try_from(item.year).unwrap_or(0),
-                watching: item.viewed_leaf_count > 0,
-                rk: item.rating_key,
-                guid: item.guid,
-                title: item.title,
-                thumb: item.thumb,
-            });
-        }
-        start += got;
-        if got < PAGE { break; }
-    }
-    let episodes = [pair("type", "4")];
-    let query = plx_plex::plex::SectionQuery {
-        section_key, sort: "originallyAvailableAt:desc", filters: &episodes, start: 0, size: NEWEST, include_meta: false,
-    };
-    for item in client.section_items_query(&query).map(|page| page.metadata).unwrap_or_default() {
-        let number = |n: i64| i32::try_from(n).unwrap_or(0);
-        out.held.insert((sid, item.grandparent_rating_key, number(item.parent_index.unwrap_or(0)), number(item.index)));
-    }
+        out.extend(client.section_items_query(&query).map(|page| page.metadata).unwrap_or_default().into_iter()
+            .map(|item| (sid, item.grandparent_rating_key, number(item.parent_index.unwrap_or(0)), number(item.index))));
+    });
+    out
 }
 
-fn read_first<T>(dirs: &[PathBuf], name: &str, limit: usize, read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+fn read_book(dirs: &[PathBuf]) -> Option<Book> {
     dirs.iter().find_map(|dir: &PathBuf| {
-        let path: &Path = &dir.join(name);
-        read(&install_files::read_bounded(dir, path, false, limit).ok()?)
+        let path: &Path = &dir.join(BOOK_FILE_NAME);
+        Book::from_json(&install_files::read_bounded(dir, path, false, STORED_BYTE_LIMIT).ok()?)
     })
 }
 
-fn read_schedule(dirs: &[PathBuf]) -> Option<Schedule> {
-    read_first(dirs, SCHEDULE_FILE_NAME, STORED_BYTE_LIMIT, Schedule::from_json)
-}
-
-fn read_scope(dirs: &[PathBuf]) -> Option<Scope> {
-    read_first(dirs, SCOPE_FILE_NAME, SCOPE_BYTE_LIMIT, |bytes| match bytes {
-        b"all" => Some(Scope::All),
-        b"mine" => Some(Scope::Mine),
-        _ => None,
-    })
-}
-
-fn write_first(dirs: &[PathBuf], name: &str, bytes: &[u8]) {
-    if !dirs.iter().any(|dir| install_files::write_atomic(dir, &dir.join(name), bytes).is_ok()) {
-        plx_base::eventlog::log(&format!("calendar: {name} could not be saved"));
+fn write_book(dirs: &[PathBuf], book: &Book) {
+    let bytes = book.to_json();
+    if !dirs.iter().any(|dir| install_files::write_atomic(dir, &dir.join(BOOK_FILE_NAME), &bytes).is_ok()) {
+        plx_base::eventlog::log("calendar: the answers could not be saved");
     }
 }
 
 /// Every file this module may have left, for "Delete all local data".
 pub(crate) fn files() -> Vec<PathBuf> {
     plx_base::paths::calendar_dirs().iter()
-        .flat_map(|dir| [SCHEDULE_FILE_NAME, SCOPE_FILE_NAME].into_iter()
-            .flat_map(|name| [dir.join(name), dir.join(format!("{name}.tmp"))]))
+        .flat_map(|dir| [dir.join(BOOK_FILE_NAME), dir.join(format!("{BOOK_FILE_NAME}.tmp"))])
         .collect()
 }
 
@@ -388,16 +476,16 @@ pub(crate) fn files() -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    const NOW: i64 = 1_798_016_400;
+    const CLOCK: Clock = Clock { unix_s: 1_798_016_400, utc_offset_s: 0 };
 
     fn who(profile: u32) -> Household {
         Household { profile, servers: vec![ServerId::UNSET], ..Default::default() }
     }
 
-    fn landed(who: Household, rows: Option<Vec<calendar::Row>>) -> Landed {
+    fn everything(who: Household, failed: bool, owed: bool) -> Landed {
         Landed {
-            who, schedule: Some(Arc::default()), download_failed: false, library: Some(Arc::default()),
-            scanned: true, scan_failed: false, scope: None, rows, unix_s: NOW, utc_offset_s: 0,
+            who, book: Arc::default(), clock: CLOCK, failed,
+            what: What::Everything { library: Some(Arc::default()), scanned: true, owed, rows: Vec::new() },
         }
     }
 
@@ -407,49 +495,83 @@ mod tests {
         CalendarDriver { disabled: false, slot: Some(rx), ..CalendarDriver::disabled() }
     }
 
+    fn now(ms: u32, later_s: i64, open: bool, playing: bool) -> Now {
+        Now { ms, clock: Clock { unix_s: CLOCK.unix_s + later_s, ..CLOCK }, open, main_ui: true, playing }
+    }
+
+    fn a_show() -> ShowRef { ShowRef { sid: ServerId::UNSET, rk: "7".into() } }
+
     #[test]
     fn an_answer_is_published_once_and_marks_its_day() {
-        let mut driver = with(landed(who(1), Some(Vec::new())));
+        let mut driver = with(everything(who(1), false, false));
         driver.land(&who(1));
-        assert_eq!((driver.view().status, driver.view().today, driver.view().revision), (Status::Ready, NOW / 86_400, 1));
+        assert_eq!((driver.view().status, driver.view().today, driver.view().revision), (Status::Ready, CLOCK.today(), 1));
         driver.land(&who(1));
         assert_eq!(driver.view().revision, 1);
     }
 
     #[test]
+    fn an_empty_list_is_loading_until_every_show_was_asked_about() {
+        let mut driver = with(everything(who(1), false, true));
+        driver.land(&who(1));
+        assert_eq!(driver.view().status, Status::Loading);
+        assert!(driver.owed, "the next turn follows");
+    }
+
+    #[test]
     fn another_profiles_answer_is_dropped() {
-        let mut driver = with(landed(who(1), Some(Vec::new())));
+        let mut driver = with(everything(who(1), false, false));
         driver.land(&who(2));
         assert_eq!(driver.view().status, Status::Loading);
-        assert!(driver.library.is_none() && driver.schedule.is_some(), "the public schedule is nobody's");
+        assert!(driver.library.is_none() && driver.built.is_none());
     }
 
     #[test]
     fn nothing_starts_while_playing_or_before_the_first_wait() {
         let mut driver = CalendarDriver { disabled: false, ..CalendarDriver::disabled() };
-        let now = |ms, open, playing| Now { ms, unix_s: NOW, utc_offset_s: 0, open, main_ui: true, playing };
-        driver.look(&now(0, false, false), who(1));
-        driver.look(&now(BOOT_WAIT_MS + 1, true, true), who(1));
-        driver.look(&now(BOOT_WAIT_MS + 1, true, false), Household::default());
+        driver.look(&now(0, 0, false, false), who(1));
+        driver.look(&now(BOOT_WAIT_MS + 1, 0, true, true), who(1));
+        driver.look(&now(BOOT_WAIT_MS + 1, 0, true, false), Household::default());
         assert!(driver.slot.is_none());
     }
 
     #[test]
     fn a_failure_waits_before_the_next_try() {
-        let mut driver = with(Landed { download_failed: true, ..landed(who(1), None) });
-        driver.schedule = None;
-        driver.look(&Now { ms: BOOT_WAIT_MS, unix_s: NOW + 5, utc_offset_s: 0, open: true, main_ui: true, playing: false }, who(1));
+        let mut driver = with(everything(who(1), true, false));
+        driver.look(&now(BOOT_WAIT_MS, 5, true, false), who(1));
         assert_eq!(driver.view().status, Status::Failed);
         assert!(driver.slot.is_none());
     }
 
     #[test]
-    fn the_scope_the_viewer_picks_wins_over_the_saved_one() {
-        let mut driver = with(Landed { scope: Some(Scope::Mine), ..landed(who(1), Some(Vec::new())) });
-        driver.disabled = true;
-        driver.set_scope(Scope::All);
+    fn an_open_show_page_ends_the_running_turn() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut driver = CalendarDriver { disabled: false, slot: Some(rx), ..CalendarDriver::disabled() };
+        driver.look(&now(0, 0, false, false), who(1));
+        assert!(!driver.hurry.load(Ordering::Relaxed));
+        driver.note_show(Some(a_show()));
+        driver.look(&now(500, 0, false, false), who(1));
+        assert!(driver.hurry.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_shows_answer_is_for_that_show_only_and_stays_under_its_own_calendar() {
+        let landed = || Landed {
+            who: who(1), book: Arc::default(), clock: CLOCK, failed: false,
+            what: What::Show { show: a_show(), rows: Vec::new() },
+        };
+        let mut driver = with(landed());
+        driver.note_show(Some(a_show()));
         driver.land(&who(1));
-        assert_eq!(driver.view().scope, Scope::All);
+        assert_eq!(driver.view().show.as_ref().map(|s| s.rk.as_str()), Some("7"));
+        driver.note_show(None);
+        assert!(driver.view().show.is_some(), "the show's calendar is on top of its page");
+        driver.note_show(Some(ShowRef { rk: "8".into(), ..a_show() }));
+        assert!(driver.view().show.is_none());
+        let mut late = with(landed());
+        late.note_show(Some(ShowRef { rk: "8".into(), ..a_show() }));
+        late.land(&who(1));
+        assert!(late.view().show.is_none() && late.show_at.is_none());
     }
 
     #[test]

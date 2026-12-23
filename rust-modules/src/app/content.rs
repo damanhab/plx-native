@@ -56,7 +56,7 @@ pub(crate) fn content_command_label(request: &ContentReq) -> &'static str {
         ContentReq::PreviewTransport(_) => "content:PreviewTransport", ContentReq::PreviewSeek(_) => "content:PreviewSeek",
         ContentReq::Panel(_) => "content:Panel", ContentReq::ItemMenu => "content:ItemMenu",
         ContentReq::CommitPreplayPick { .. } => "content:CommitPreplayPick",
-        ContentReq::CalendarScope(_) => "content:CalendarScope",
+        ContentReq::ShowCalendar => "content:ShowCalendar",
     }
 }
 
@@ -762,7 +762,10 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                 app.pages.nav.next_style = plx_ui::containers::modal::Style::Opaque { snapshot: true };
                 app.pages.request_with_return(source, NavOp::Present(AppArg::Content(arg)), ret);
             }
-            ContentReq::CalendarScope(scope) => app.bridge.calendar_set_scope(scope),
+            ContentReq::ShowCalendar => {
+                halt_screen_preview(app);
+                bridge::nav_push_with_return(&mut app.pages, AppArg::Extension(plx_screens::calendar::KIND_SHOW), ret);
+            }
             ContentReq::Back => {
                 halt_screen_preview(app);
                 content_back(&mut app.pages, source, entry, ret);

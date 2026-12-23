@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Kalendar",
   "calendar.page.copy": "Datumi emitiranja: TVmaze.com",
-  "calendar.scope.mine": "Moje serije",
-  "calendar.scope.all": "Sve serije",
   "calendar.day.today": "Danas",
   "calendar.day.tomorrow": "Sutra",
   "calendar.day.header": "{weekday}, {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "Dohvaćanje rasporeda…",
   "calendar.state.failed": "Raspored se nije mogao učitati",
   "calendar.empty.mine": "Nema novih epizoda u sljedećih 30 dana",
-  "calendar.empty.all": "Nema novih epizoda u sljedećih 30 dana",
+  "calendar.empty.show": "Nema najavljenih epizoda",
+  "calendar.show.title": "Nadolazeće epizode",
   "calendar.show.next": "Sljedeća epizoda: {day}"
 }

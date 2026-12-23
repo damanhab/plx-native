@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Календарь",
   "calendar.page.copy": "Даты выхода: TVmaze.com",
-  "calendar.scope.mine": "Мои сериалы",
-  "calendar.scope.all": "Все сериалы",
   "calendar.day.today": "Сегодня",
   "calendar.day.tomorrow": "Завтра",
   "calendar.day.header": "{weekday}, {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "Загружаем расписание…",
   "calendar.state.failed": "Не удалось загрузить расписание",
   "calendar.empty.mine": "Нет новых серий в ближайшие 30 дней",
-  "calendar.empty.all": "Нет новых серий в ближайшие 30 дней",
+  "calendar.empty.show": "Новые серии пока не объявлены",
+  "calendar.show.title": "Ближайшие серии",
   "calendar.show.next": "Следующая серия: {day}"
 }

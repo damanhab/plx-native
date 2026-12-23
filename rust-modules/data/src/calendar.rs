@@ -1,48 +1,58 @@
-//! The calendar of upcoming episodes: the public schedule reduced to what the page needs, the
-//! viewer's shows, and the pure match between the two.
+//! The calendar of upcoming episodes: what the public TV database said about each of the viewer's
+//! shows, and the pure step from that to the lines the pages draw.
 //!
-//! No IO and no clock here. `app::adapters::calendar` downloads the schedule, scans the libraries
-//! and hands this module the bytes, the shows, the day and the zone; the page reads the published
-//! [`CalendarView`]. The schedule is TVmaze's (CC BY-SA: the page credits it).
+//! No IO and no clock here. `app::adapters::calendar` asks TVmaze about one show at a time ([`Want`]
+//! says what to ask, [`Entry`] keeps the answer) and hands this module the shows, the day and the
+//! zone; the pages read the published [`CalendarView`]. The data is TVmaze's (CC BY-SA: the pages
+//! credit it).
 //!
-//! A show is matched by its TheTVDB id, then its IMDb id, and only then by its name AND year. A
-//! match that is not certain is no match: a wrong date is worse than a missing one.
+//! A show is found by its TheTVDB id, then its IMDb id, and only then by its name AND year. An
+//! answer that is not certain is no answer: a wrong date is worse than a missing one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use plx_plex::plex::ServerId;
 use serde::{Deserialize, Serialize};
 
-/// The days the page lists, today included.
+/// The days the calendar page lists, today included. A show's own page lists every announced episode.
 pub const HORIZON_DAYS: i64 = 30;
-/// The largest schedule accepted from the network (it was 8.7 MB on 2026-12-22).
-pub const FEED_BYTE_LIMIT: usize = 24 * 1024 * 1024;
-/// The largest compact copy accepted from disk.
+/// The largest answer accepted about one show: a daily programme's whole episode list is a few MB.
+pub const ANSWER_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+/// The largest book accepted from disk.
 pub const STORED_BYTE_LIMIT: usize = 8 * 1024 * 1024;
-const STORED_VERSION: u32 = 1;
+const STORED_VERSION: u32 = 2;
 const DAY_S: i64 = 86_400;
+const API: &str = "https://api.tvmaze.com";
 
-/// One show the schedule names.
+/// How long an answer stands: for a show still being made, one that has ended, and one not found.
+const RUNNING_AGE_S: i64 = 7 * DAY_S;
+const ENDED_AGE_S: i64 = 60 * DAY_S;
+const UNKNOWN_AGE_S: i64 = 30 * DAY_S;
+/// The same for a show whose page is open.
+const OPEN_AGE_S: i64 = DAY_S;
+/// An answer nobody has asked about for this long is dropped.
+const FORGET_AGE_S: i64 = 120 * DAY_S;
+
+/// One show as the database knows it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AirShow {
     pub id: u32,
     pub name: String,
-    /// The year it premiered; 0 when the schedule does not say.
+    /// The year it premiered; 0 when unknown.
     pub year: i32,
     pub tvdb: String,
     pub imdb: String,
     /// The network or streaming service, empty when none is named.
     pub channel: String,
+    pub ended: bool,
 }
 
 /// One episode still to air.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Airing {
-    /// Index into [`Schedule::shows`].
-    pub show: u32,
     pub season: i32,
-    /// 0 for a special the schedule does not number.
+    /// 0 for a special that has no number.
     pub number: i32,
     pub title: String,
     /// The instant it airs in Unix seconds; 0 when only the day is known (most streaming releases).
@@ -51,14 +61,148 @@ pub struct Airing {
     pub day: i64,
 }
 
-/// The downloaded schedule, reduced to the coming weeks. Every show is kept, not only the viewer's,
-/// so a show added to a library later the same day has its dates at once.
+/// What the database answered about one show.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Schedule {
-    version: u32,
-    pub fetched_at: i64,
-    pub shows: Vec<AirShow>,
+pub struct Entry {
+    pub asked_at: i64,
+    /// `None`: the database has no show that is certainly this one.
+    pub show: Option<AirShow>,
     pub airings: Vec<Airing>,
+}
+
+impl Entry {
+    /// Is it time to ask again? The ages differ a little by show, so a first run's shows do not all
+    /// come due in the same hour.
+    fn stale(&self, now: i64, open: bool) -> bool {
+        let age = match &self.show {
+            None => UNKNOWN_AGE_S,
+            Some(show) if show.ended => ENDED_AGE_S,
+            Some(_) if open => OPEN_AGE_S,
+            Some(show) => RUNNING_AGE_S + i64::from(show.id % 48) * 3_600,
+        };
+        !(0..age).contains(&(now - self.asked_at))
+    }
+}
+
+/// Every answer kept, by [`Want::key`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Book {
+    version: u32,
+    pub entries: BTreeMap<String, Entry>,
+}
+
+impl Book {
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    /// The copy from disk; `None` for a damaged one, or another version's.
+    pub fn from_json(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(bytes).ok().filter(|book| book.version == STORED_VERSION)
+    }
+
+    pub fn get(&self, want: &Want) -> Option<&Entry> {
+        self.entries.get(&want.key()?)
+    }
+
+    /// Must this show be asked about? `open`: its own page is on screen.
+    pub fn owes(&self, want: &Want, now: i64, open: bool) -> bool {
+        want.key().is_some_and(|key| self.entries.get(&key).is_none_or(|entry| entry.stale(now, open)))
+    }
+
+    /// Keep one answer, and drop what has not been asked about in months.
+    pub fn put(&mut self, want: &Want, mut entry: Entry) {
+        let Some(key) = want.key() else { return };
+        self.version = STORED_VERSION;
+        let now = entry.asked_at;
+        // An episode is no longer "next" once it has aired, but its day is not over: keep today's.
+        if let (true, Some(old)) = (entry.airings.is_empty(), self.entries.get(&key)) {
+            entry.airings = old.airings.iter().filter(|a| a.day >= now.div_euclid(DAY_S) - 1 && a.day <= now.div_euclid(DAY_S))
+                .cloned().collect();
+        }
+        self.entries.retain(|_, old| now - old.asked_at < FORGET_AGE_S);
+        self.entries.insert(key, entry);
+    }
+}
+
+/// What identifies one of the viewer's shows to the database.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Want {
+    pub tvdb: Option<String>,
+    pub imdb: Option<String>,
+    pub title: String,
+    pub year: i32,
+}
+
+/// One question about a show: where to ask, and how to read the answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// Answers the show itself.
+    Show(String),
+    /// Answers a list of shows with a similar name.
+    Named(String),
+}
+
+impl Ask {
+    pub fn url(&self) -> &str {
+        match self { Ask::Show(url) | Ask::Named(url) => url }
+    }
+}
+
+impl Want {
+    /// `None` for a show nothing certain can be asked about.
+    pub fn key(&self) -> Option<String> {
+        if let Some(id) = &self.tvdb { return Some(format!("tvdb:{id}")); }
+        if let Some(id) = &self.imdb { return Some(format!("imdb:{id}")); }
+        let name = plain_name(&self.title);
+        (!name.is_empty() && self.year != 0).then(|| format!("name:{name}:{}", self.year))
+    }
+
+    /// What to ask, in order, until one answer is certain. A show found before is asked for by its number.
+    pub fn asks(&self, known: Option<&Entry>) -> Vec<Ask> {
+        if let Some(show) = known.and_then(|entry| entry.show.as_ref()) {
+            return vec![Ask::Show(format!("{API}/shows/{}", show.id))];
+        }
+        let mut out = Vec::new();
+        if let Some(id) = &self.tvdb { out.push(Ask::Show(format!("{API}/lookup/shows?thetvdb={}", percent(id)))); }
+        if let Some(id) = &self.imdb { out.push(Ask::Show(format!("{API}/lookup/shows?imdb={}", percent(id)))); }
+        if !plain_name(&self.title).is_empty() && self.year != 0 {
+            out.push(Ask::Named(format!("{API}/search/shows?q={}", percent(without_year(&self.title)))));
+        }
+        out
+    }
+
+    /// The show an answer names, and whether it has an episode announced. `None`: not certainly this one.
+    pub fn read(&self, ask: &Ask, body: &[u8]) -> Option<(AirShow, bool)> {
+        match ask {
+            Ask::Show(_) => serde_json::from_slice::<WireShow>(body).ok()?.reduce(),
+            Ask::Named(_) => {
+                let found: Vec<WireFound> = serde_json::from_slice(body).ok()?;
+                let mut near = found.into_iter().filter_map(|f| f.show?.reduce()).filter(|(show, _)| self.is_named(show));
+                let only = near.next()?;
+                near.next().is_none().then_some(only)
+            }
+        }
+    }
+
+    fn is_named(&self, show: &AirShow) -> bool {
+        let differs = |mine: &Option<String>, theirs: &str| mine.as_ref().is_some_and(|m| !theirs.is_empty() && m != theirs);
+        plain_name(&show.name) == plain_name(&self.title)
+            && show.year != 0 && self.year != 0 && (show.year - self.year).abs() <= 1
+            && !differs(&self.tvdb, &show.tvdb) && !differs(&self.imdb, &show.imdb)
+    }
+}
+
+/// Where a show's episodes are listed.
+pub fn episodes_url(show: &AirShow) -> String {
+    format!("{API}/shows/{}/episodes?specials=1", show.id)
+}
+
+fn percent(text: &str) -> String {
+    text.bytes().map(|b| match b {
+        b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
 }
 
 #[derive(Deserialize)]
@@ -75,12 +219,11 @@ struct WireEpisode {
     airtime: Option<String>,
     #[serde(default)]
     airstamp: Option<String>,
-    #[serde(rename = "_embedded", default)]
-    embedded: Option<WireEmbedded>,
 }
 
 #[derive(Deserialize)]
-struct WireEmbedded {
+struct WireFound {
+    #[serde(default)]
     show: Option<WireShow>,
 }
 
@@ -90,6 +233,8 @@ struct WireShow {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     premiered: Option<String>,
     #[serde(default)]
     network: Option<WireChannel>,
@@ -97,6 +242,8 @@ struct WireShow {
     web_channel: Option<WireChannel>,
     #[serde(default)]
     externals: Option<WireExternals>,
+    #[serde(rename = "_links", default)]
+    links: Option<WireLinks>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +258,29 @@ struct WireExternals {
     thetvdb: Option<u64>,
     #[serde(default)]
     imdb: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireLinks {
+    #[serde(default)]
+    nextepisode: Option<serde::de::IgnoredAny>,
+}
+
+impl WireShow {
+    fn reduce(self) -> Option<(AirShow, bool)> {
+        let next = self.links.is_some_and(|l| l.nextepisode.is_some());
+        let externals = self.externals;
+        let show = AirShow {
+            id: self.id,
+            name: self.name.filter(|n| !n.is_empty())?,
+            year: self.premiered.as_deref().and_then(|p| p.get(..4)?.parse().ok()).unwrap_or(0),
+            tvdb: externals.as_ref().and_then(|e| e.thetvdb).map(|id| id.to_string()).unwrap_or_default(),
+            imdb: externals.and_then(|e| e.imdb).unwrap_or_default(),
+            channel: self.network.or(self.web_channel).and_then(|c| c.name).unwrap_or_default(),
+            ended: self.status.as_deref() == Some("Ended") && !next,
+        };
+        Some((show, next))
+    }
 }
 
 /// `YYYY-MM-DD` (anything after it is ignored) as days since 1970-01-01.
@@ -138,30 +308,13 @@ fn instant_of(stamp: &str) -> Option<i64> {
     Some(if zone.starts_with('-') { local + offset } else { local - offset })
 }
 
-impl Schedule {
-    /// Reduce the downloaded schedule to the days the page can show. `None`: not a schedule.
-    ///
-    /// Read one episode at a time ([`Reduce`]): the whole reply as values would be several times
-    /// its size, on a television with little memory to spare.
-    pub fn parse(bytes: &[u8], now: i64) -> Option<Self> {
-        use serde::Deserializer;
-        let mut json = serde_json::Deserializer::from_slice(bytes);
-        let mut out = json.deserialize_seq(Reduce { today: now.div_euclid(DAY_S) }).ok()?;
-        out.version = STORED_VERSION;
-        out.fetched_at = now;
-        Some(out)
-    }
-
-    pub fn to_json(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
-    }
-
-    /// The compact copy from disk; `None` for a damaged one, or another version's.
-    pub fn from_json(bytes: &[u8]) -> Option<Self> {
-        let out: Self = serde_json::from_slice(bytes).ok()?;
-        let whole = out.airings.iter().all(|a| (a.show as usize) < out.shows.len());
-        (out.version == STORED_VERSION && whole).then_some(out)
-    }
+/// The coming episodes of one show's episode list. `None`: not an episode list.
+///
+/// Read one episode at a time ([`Reduce`]): the whole list as values would be several times its size,
+/// on a television with little memory to spare.
+pub fn read_airings(body: &[u8], now: i64) -> Option<Vec<Airing>> {
+    use serde::Deserializer;
+    serde_json::Deserializer::from_slice(body).deserialize_seq(Reduce { today: now.div_euclid(DAY_S) }).ok()
 }
 
 struct Reduce {
@@ -169,39 +322,19 @@ struct Reduce {
 }
 
 impl<'de> serde::de::Visitor<'de> for Reduce {
-    type Value = Schedule;
+    type Value = Vec<Airing>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a list of episodes")
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Schedule, A::Error> {
-        let mut out = Schedule::default();
-        let mut index: HashMap<u32, u32> = HashMap::new();
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
         while let Some(episode) = seq.next_element::<WireEpisode>()? {
-            let Some(day) = episode.airdate.as_deref().and_then(day_of) else { continue };
-            // A day either side: the viewer's day can be the channel's yesterday or tomorrow, and
-            // the copy is read until the next day's download replaces it.
-            if day < self.today - 1 || day > self.today + HORIZON_DAYS + 2 {
-                continue;
-            }
-            let Some(show) = episode.embedded.and_then(|e| e.show) else { continue };
-            let Some(name) = show.name.filter(|n| !n.is_empty()) else { continue };
-            let at = *index.entry(show.id).or_insert_with(|| {
-                let externals = show.externals;
-                out.shows.push(AirShow {
-                    id: show.id,
-                    name,
-                    year: show.premiered.as_deref().and_then(|p| p.get(..4)?.parse().ok()).unwrap_or(0),
-                    tvdb: externals.as_ref().and_then(|e| e.thetvdb).map(|id| id.to_string()).unwrap_or_default(),
-                    imdb: externals.and_then(|e| e.imdb).unwrap_or_default(),
-                    channel: show.network.or(show.web_channel).and_then(|c| c.name).unwrap_or_default(),
-                });
-                (out.shows.len() - 1) as u32
-            });
+            // A day early: the viewer's day can still be the channel's yesterday.
+            let Some(day) = episode.airdate.as_deref().and_then(day_of).filter(|day| *day >= self.today - 1) else { continue };
             let timed = episode.airtime.is_some_and(|t| !t.is_empty());
-            out.airings.push(Airing {
-                show: at,
+            out.push(Airing {
                 season: episode.season.unwrap_or(0),
                 number: episode.number.unwrap_or(0),
                 title: episode.name.unwrap_or_default(),
@@ -213,29 +346,19 @@ impl<'de> serde::de::Visitor<'de> for Reduce {
     }
 }
 
-/// A show one of the viewer's libraries holds.
+/// A show on one of the viewer's servers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LibraryShow {
     pub sid: ServerId,
     pub rk: String,
     /// `plex://show/…`, what a Watchlist row is matched to it by.
     pub guid: String,
-    pub title: String,
-    pub year: i32,
-    pub tvdb: Option<String>,
-    pub imdb: Option<String>,
     pub thumb: String,
-    /// The viewer has watched some of it.
-    pub watching: bool,
+    pub want: Want,
 }
 
-/// Every show the viewer's servers hold, and the newest episodes already on them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Library {
-    pub shows: Vec<LibraryShow>,
-    /// `(server, show, season, episode)`.
-    pub held: HashSet<(ServerId, String, i32, i32)>,
-}
+/// Episodes already on the servers: `(server, show, season, episode)`.
+pub type Held = HashSet<(ServerId, String, i32, i32)>;
 
 /// A show on the viewer's Watchlist.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -247,11 +370,17 @@ pub struct Wished {
     pub thumb: String,
 }
 
+impl Wished {
+    pub fn want(&self) -> Want {
+        Want { tvdb: None, imdb: None, title: self.title.clone(), year: self.year }
+    }
+}
+
 /// What OK on a row opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Library { sid: ServerId, rk: String },
-    /// On no server the viewer has: the catalog page of a Watchlist title.
+    /// The catalog page of a Watchlist title the viewer has not started.
     Catalog { hex: [u8; 12] },
 }
 
@@ -272,20 +401,10 @@ pub struct Row {
     pub channel: String,
     pub thumb: String,
     pub target: Target,
-    /// Every library copy of the show, for a show page asking for its next episode.
-    pub copies: Vec<(ServerId, String)>,
-    /// A show the viewer watches or has on the Watchlist.
-    pub mine: bool,
-    /// Already on one of the viewer's servers.
+    /// Its time has come, so a server can have it.
+    pub aired: bool,
+    /// Aired, and already on one of the viewer's servers.
     pub on_plex: bool,
-}
-
-/// Which shows the page lists.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Scope {
-    #[default]
-    Mine,
-    All,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -293,8 +412,16 @@ pub enum Status {
     #[default]
     Loading,
     Ready,
-    /// The schedule or the libraries could not be read, and there is nothing older to show.
+    /// Neither the database nor a server answered, and there is nothing older to show.
     Failed,
+}
+
+/// The upcoming episodes of the one show whose page is open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShowView {
+    pub sid: ServerId,
+    pub rk: String,
+    pub rows: Vec<Row>,
 }
 
 /// What the screens read.
@@ -303,13 +430,14 @@ pub struct CalendarView {
     /// Moves whenever anything below does; the view's whole identity.
     pub revision: u64,
     pub status: Status,
-    pub scope: Scope,
     /// The viewer's day, in days since 1970-01-01.
     pub today: i64,
     pub utc_offset_s: i32,
     /// The server that fetches a Watchlist-only title's poster.
     pub art_server: ServerId,
+    /// The next [`HORIZON_DAYS`] of the shows the viewer watches or has on the Watchlist.
     pub rows: Arc<Vec<Row>>,
+    pub show: Option<Arc<ShowView>>,
 }
 
 impl PartialEq for CalendarView {
@@ -319,149 +447,129 @@ impl PartialEq for CalendarView {
 }
 
 impl CalendarView {
-    /// The next episode of a library show that is not on a server yet.
-    pub fn next_episode(&self, sid: ServerId, rk: &str) -> Option<&Row> {
-        self.rows.iter().find(|r| !r.on_plex && r.copies.iter().any(|(s, k)| *s == sid && k == rk))
+    /// Every announced episode of a show whose page is open; empty until they are known.
+    pub fn upcoming(&self, sid: ServerId, rk: &str) -> &[Row] {
+        self.show.as_ref().filter(|s| s.sid == sid && s.rk == rk).map_or(&[], |s| &s.rows)
     }
 }
 
 /// A name as it is compared: letters and digits only, without a trailing `(2019)`.
 fn plain_name(name: &str) -> String {
+    without_year(name).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn without_year(name: &str) -> &str {
     let name = name.trim();
-    let name = match name.rfind('(') {
-        Some(at) if name.ends_with(')') && name[at + 1..name.len() - 1].bytes().all(|b| b.is_ascii_digit()) => &name[..at],
+    match name.rfind('(') {
+        Some(at) if name.ends_with(')') && name[at + 1..name.len() - 1].bytes().all(|b| b.is_ascii_digit()) => name[..at].trim_end(),
         _ => name,
-    };
-    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
-}
-
-struct Matcher<'a> {
-    shows: &'a [AirShow],
-    tvdb: HashMap<&'a str, usize>,
-    imdb: HashMap<&'a str, usize>,
-    names: HashMap<String, Vec<usize>>,
-}
-
-impl<'a> Matcher<'a> {
-    fn new(shows: &'a [AirShow]) -> Self {
-        let mut out = Self { shows, tvdb: HashMap::new(), imdb: HashMap::new(), names: HashMap::new() };
-        for (i, show) in shows.iter().enumerate() {
-            if !show.tvdb.is_empty() {
-                out.tvdb.insert(&show.tvdb, i);
-            }
-            if !show.imdb.is_empty() {
-                out.imdb.insert(&show.imdb, i);
-            }
-            out.names.entry(plain_name(&show.name)).or_default().push(i);
-        }
-        out
     }
+}
 
-    fn find(&self, tvdb: Option<&str>, imdb: Option<&str>, title: &str, year: i32) -> Option<usize> {
-        if let Some(i) = tvdb.and_then(|id| self.tvdb.get(id)).or_else(|| self.imdb.get(imdb?)) {
-            return Some(*i);
-        }
-        let name = plain_name(title);
-        if name.is_empty() || year == 0 {
-            return None;
-        }
-        let differs = |mine: Option<&str>, theirs: &str| mine.is_some_and(|m| !theirs.is_empty() && m != theirs);
-        let mut near = self.names.get(&name)?.iter().copied().filter(|&i| {
-            let show = &self.shows[i];
-            show.year != 0 && (show.year - year).abs() <= 1 && !differs(tvdb, &show.tvdb) && !differs(imdb, &show.imdb)
+/// The clock a list is built for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Clock {
+    pub unix_s: i64,
+    pub utc_offset_s: i32,
+}
+
+impl Clock {
+    pub fn today(self) -> i64 {
+        (self.unix_s + i64::from(self.utc_offset_s)).div_euclid(DAY_S)
+    }
+}
+
+/// One show's lines, from today for `days` days (`None`: all that is announced), in airing order.
+fn show_rows(entry: &Entry, copies: &[&LibraryShow], held: &Held, clock: Clock, days: Option<i64>, line: impl Fn() -> (String, String, Target)) -> Vec<Row> {
+    let Some(show) = &entry.show else { return Vec::new() };
+    let today = clock.today();
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let mut rows: Vec<Row> = Vec::new();
+    for airing in &entry.airings {
+        let day = if airing.at > 0 { (airing.at + i64::from(clock.utc_offset_s)).div_euclid(DAY_S) } else { airing.day };
+        if day < today || days.is_some_and(|days| day >= today + days) { continue; }
+        if airing.number > 0 && !seen.insert((airing.season, airing.number)) { continue; }
+        let (title, thumb, target) = line();
+        // A server can hold a stand-in for an episode still to come: before its time it is not there.
+        let aired = if airing.at > 0 { airing.at <= clock.unix_s } else { day <= today };
+        rows.push(Row {
+            day, at: airing.at, show: title, season: airing.season, number: airing.number, last: airing.number,
+            episode: airing.title.clone(), channel: show.channel.clone(), thumb, target, aired,
+            on_plex: aired && copies.iter().any(|c| held.contains(&(c.sid, c.rk.clone(), airing.season, airing.number))),
         });
-        let only = near.next()?;
-        near.next().is_none().then_some(only)
     }
-}
-
-/// The viewer's side of one scheduled show.
-struct Followed<'a> {
-    best: Option<&'a LibraryShow>,
-    copies: Vec<(ServerId, String)>,
-    wished: Option<&'a Wished>,
-}
-
-/// Every upcoming episode of every show the viewer has, in the order the page lists them.
-pub fn build(schedule: &Schedule, library: &Library, wished: &[Wished], now: i64, utc_offset_s: i32) -> Vec<Row> {
-    let matcher = Matcher::new(&schedule.shows);
-    let mut followed: HashMap<usize, Followed<'_>> = HashMap::new();
-    let mut by_guid: HashMap<&str, usize> = HashMap::new();
-    for show in &library.shows {
-        let Some(i) = matcher.find(show.tvdb.as_deref(), show.imdb.as_deref(), &show.title, show.year) else { continue };
-        if !show.guid.is_empty() {
-            by_guid.insert(&show.guid, i);
-        }
-        let entry = followed.entry(i).or_insert(Followed { best: None, copies: Vec::new(), wished: None });
-        entry.copies.push((show.sid, show.rk.clone()));
-        if entry.best.is_none_or(|best| show.watching && !best.watching) {
-            entry.best = Some(show);
-        }
-    }
-    for wish in wished {
-        let found = by_guid.get(wish.guid.as_str()).copied().or_else(|| matcher.find(None, None, &wish.title, wish.year));
-        if let Some(i) = found {
-            followed.entry(i).or_insert(Followed { best: None, copies: Vec::new(), wished: None }).wished = Some(wish);
-        }
-    }
-
-    let offset = i64::from(utc_offset_s);
-    let today = (now + offset).div_euclid(DAY_S);
-    let mut seen: HashSet<(u32, i32, i32)> = HashSet::new();
-    let mut rows: Vec<(u32, Row)> = Vec::new();
-    for airing in &schedule.airings {
-        let Some(who) = followed.get(&(airing.show as usize)) else { continue };
-        let day = if airing.at > 0 { (airing.at + offset).div_euclid(DAY_S) } else { airing.day };
-        if day < today || day >= today + HORIZON_DAYS {
-            continue;
-        }
-        if airing.number > 0 && !seen.insert((airing.show, airing.season, airing.number)) {
-            continue;
-        }
-        let show = &schedule.shows[airing.show as usize];
-        let (title, thumb, target) = match (who.best, who.wished) {
-            (Some(best), _) => (&best.title, &best.thumb, Target::Library { sid: best.sid, rk: best.rk.clone() }),
-            (None, Some(wish)) => (&wish.title, &wish.thumb, Target::Catalog { hex: wish.hex }),
-            (None, None) => continue,
-        };
-        rows.push((airing.show, Row {
-            day,
-            at: airing.at,
-            show: title.clone(),
-            season: airing.season,
-            number: airing.number,
-            last: airing.number,
-            episode: airing.title.clone(),
-            channel: show.channel.clone(),
-            thumb: thumb.clone(),
-            target,
-            mine: who.wished.is_some() || who.best.is_some_and(|b| b.watching),
-            on_plex: who.copies.iter()
-                .any(|(sid, rk)| library.held.contains(&(*sid, rk.clone(), airing.season, airing.number))),
-            copies: who.copies.clone(),
-        }));
-    }
-    // An unknown time sorts after the known ones of its day.
-    rows.sort_by(|(a_id, a), (b_id, b)| {
-        let key = |r: &Row| (r.day, if r.at > 0 { r.at } else { i64::MAX });
-        key(a).cmp(&key(b)).then_with(|| a.show.cmp(&b.show)).then(a_id.cmp(b_id))
-            .then((a.season, a.number).cmp(&(b.season, b.number)))
-    });
+    rows.sort_by_key(|r| (r.day, order(r), r.season, r.number));
     // A season released at once is one line, not ten.
-    let mut out: Vec<(u32, Row)> = Vec::with_capacity(rows.len());
-    for (id, row) in rows {
-        if let Some((last_id, last)) = out.last_mut() {
-            if *last_id == id && last.day == row.day && last.season == row.season
-                && last.on_plex == row.on_plex && last.number > 0 && row.number == last.last + 1
+    let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(last) = out.last_mut() {
+            if last.day == row.day && last.season == row.season && last.on_plex == row.on_plex
+                && last.number > 0 && row.number == last.last + 1
             {
                 last.last = row.number;
                 last.episode.clear();
                 continue;
             }
         }
-        out.push((id, row));
+        out.push(row);
     }
-    out.into_iter().map(|(_, row)| row).collect()
+    out
+}
+
+/// An unknown time sorts after the known ones of its day.
+fn order(row: &Row) -> i64 {
+    if row.at > 0 { row.at } else { i64::MAX }
+}
+
+/// The calendar page: the coming days of every show the viewer watches (`library`, the most recently
+/// watched first) or has on the Watchlist.
+pub fn build(book: &Book, library: &[LibraryShow], wished: &[Wished], held: &Held, clock: Clock) -> Vec<Row> {
+    struct Followed<'a> { entry: &'a Entry, copies: Vec<&'a LibraryShow>, wish: Option<&'a Wished> }
+    // By the database's own number: two servers' copies, and a Watchlist title, can be one show.
+    let mut followed: HashMap<u32, Followed<'_>> = HashMap::new();
+    for show in library {
+        let Some((entry, air)) = book.get(&show.want).and_then(|e| Some((e, e.show.as_ref()?))) else { continue };
+        followed.entry(air.id).or_insert(Followed { entry, copies: Vec::new(), wish: None }).copies.push(show);
+    }
+    for wish in wished {
+        if in_library(library, wish) { continue; }
+        let Some((entry, air)) = book.get(&wish.want()).and_then(|e| Some((e, e.show.as_ref()?))) else { continue };
+        followed.entry(air.id).or_insert(Followed { entry, copies: Vec::new(), wish: Some(wish) });
+    }
+    let mut rows: Vec<(u32, Row)> = Vec::new();
+    for (id, who) in &followed {
+        let line = || match (who.copies.first(), who.wish) {
+            (Some(c), _) => (c.want.title.clone(), c.thumb.clone(), Target::Library { sid: c.sid, rk: c.rk.clone() }),
+            (None, Some(w)) => (w.title.clone(), w.thumb.clone(), Target::Catalog { hex: w.hex }),
+            (None, None) => unreachable!("a followed show has a copy or a wish"),
+        };
+        rows.extend(show_rows(who.entry, &who.copies, held, clock, Some(HORIZON_DAYS), line).into_iter().map(|row| (*id, row)));
+    }
+    rows.sort_by(|(a_id, a), (b_id, b)| {
+        (a.day, order(a)).cmp(&(b.day, order(b))).then_with(|| a.show.cmp(&b.show)).then(a_id.cmp(b_id))
+            .then((a.season, a.number).cmp(&(b.season, b.number)))
+    });
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// Every announced episode of one show.
+pub fn build_show(book: &Book, show: &LibraryShow, held: &Held, clock: Clock) -> Vec<Row> {
+    let Some(entry) = book.get(&show.want) else { return Vec::new() };
+    show_rows(entry, &[show], held, clock, None,
+        || (show.want.title.clone(), show.thumb.clone(), Target::Library { sid: show.sid, rk: show.rk.clone() }))
+}
+
+fn in_library(library: &[LibraryShow], wish: &Wished) -> bool {
+    !wish.guid.is_empty() && library.iter().any(|show| show.guid == wish.guid)
+}
+
+/// Everything the calendar page needs an answer about, the most recently watched first.
+pub fn wants(library: &[LibraryShow], wished: &[Wished]) -> Vec<Want> {
+    let mut seen = HashSet::new();
+    library.iter().map(|show| show.want.clone())
+        .chain(wished.iter().filter(|wish| !in_library(library, wish)).map(Wished::want))
+        .filter(|want| want.key().is_some_and(|key| seen.insert(key)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -470,23 +578,38 @@ mod tests {
 
     /// 2026-12-23 09:00 UTC, noon in Riyadh.
     const NOW: i64 = 1_798_016_400;
-    const RIYADH: i32 = 3 * 3_600;
+    const RIYADH: Clock = Clock { unix_s: NOW, utc_offset_s: 3 * 3_600 };
 
-    fn wire(id: u32, name: &str, tvdb: &str, episodes: &[(&str, &str, &str, i32, i32)]) -> Vec<String> {
-        episodes.iter().map(|(date, time, stamp, season, number)| format!(
-            r#"{{"id":1,"name":"Ep {number}","season":{season},"number":{number},"airdate":"{date}","airtime":"{time}","airstamp":"{stamp}","rating":{{"average":null}},"_embedded":{{"show":{{"id":{id},"name":"{name}","premiered":"2024-05-01","network":null,"webChannel":{{"name":"HBO"}},"externals":{{"tvrage":null,"thetvdb":{tvdb},"imdb":null}},"image":null}}}}}}"#
-        )).collect()
+    fn wire_show(id: u32, name: &str, tvdb: &str, next: bool) -> String {
+        let next = if next { r#","nextepisode":{"href":"x","name":"y"}"# } else { "" };
+        format!(r#"{{"id":{id},"name":"{name}","status":"Running","premiered":"2024-05-01","network":null,"webChannel":{{"name":"HBO"}},"externals":{{"tvrage":null,"thetvdb":{tvdb},"imdb":null}},"image":null,"_links":{{"self":{{"href":"x"}}{next}}}}}"#)
     }
 
-    fn schedule(parts: Vec<Vec<String>>) -> Schedule {
-        let json = format!("[{}]", parts.concat().join(","));
-        Schedule::parse(json.as_bytes(), NOW).expect("a schedule")
+    /// `(date, time, stamp, season, number)`.
+    type Ep<'a> = (&'a str, &'a str, &'a str, i32, i32);
+
+    fn airings(episodes: &[Ep<'_>]) -> Vec<Airing> {
+        let json: Vec<String> = episodes.iter().map(|(date, time, stamp, season, number)| format!(
+            r#"{{"id":1,"name":"Ep {number}","season":{season},"number":{number},"type":"regular","airdate":"{date}","airtime":"{time}","airstamp":"{stamp}","rating":{{"average":null}},"image":null}}"#
+        )).collect();
+        read_airings(format!("[{}]", json.join(",")).as_bytes(), NOW).expect("a list")
     }
 
-    fn sid() -> ServerId { ServerId::UNSET }
+    fn want(title: &str, tvdb: Option<&str>) -> Want {
+        Want { tvdb: tvdb.map(Into::into), imdb: None, title: title.into(), year: 2024 }
+    }
 
     fn show(rk: &str, title: &str, tvdb: Option<&str>) -> LibraryShow {
-        LibraryShow { sid: sid(), rk: rk.into(), title: title.into(), year: 2024, tvdb: tvdb.map(Into::into), ..Default::default() }
+        LibraryShow { sid: ServerId::UNSET, rk: rk.into(), want: want(title, tvdb), ..Default::default() }
+    }
+
+    fn book(shows: &[(u32, Want, &[Ep<'_>])]) -> Book {
+        let mut book = Book::default();
+        for (id, want, episodes) in shows {
+            let air = AirShow { id: *id, name: want.title.clone(), channel: "HBO".into(), ..Default::default() };
+            book.put(want, Entry { asked_at: NOW, show: Some(air), airings: airings(episodes) });
+        }
+        book
     }
 
     #[test]
@@ -509,9 +632,9 @@ mod tests {
     #[test]
     fn an_evening_episode_abroad_falls_on_the_viewers_own_day() {
         // 21:00 in New York on the 26th is 05:00 in Riyadh on the 27th.
-        let s = schedule(vec![wire(7, "Dune", "11", &[("2026-12-26", "21:00", "2026-12-27T02:00:00+00:00", 2, 5)])]);
-        let library = Library { shows: vec![show("1", "Dune", Some("11"))], ..Default::default() };
-        let rows = build(&s, &library, &[], NOW, RIYADH);
+        let dune = show("1", "Dune", Some("11"));
+        let b = book(&[(7, dune.want.clone(), &[("2026-12-26", "21:00", "2026-12-27T02:00:00+00:00", 2, 5)])]);
+        let rows = build(&b, &[dune], &[], &Held::new(), RIYADH);
         assert_eq!(rows.len(), 1);
         assert_eq!(crate::watchlist::ymd_of_unix_days(rows[0].day), "2026-12-27");
         assert_eq!((rows[0].season, rows[0].number, rows[0].channel.as_str()), (2, 5, "HBO"));
@@ -519,92 +642,121 @@ mod tests {
 
     #[test]
     fn a_release_without_a_time_keeps_its_day_and_no_clock() {
-        let s = schedule(vec![wire(7, "Dune", "11", &[("2026-12-26", "", "2026-12-26T12:00:00+00:00", 1, 1)])]);
-        let library = Library { shows: vec![show("1", "Dune", Some("11"))], ..Default::default() };
-        let rows = build(&s, &library, &[], NOW, 14 * 3_600);
+        let dune = show("1", "Dune", Some("11"));
+        let b = book(&[(7, dune.want.clone(), &[("2026-12-26", "", "2026-12-26T12:00:00+00:00", 1, 1)])]);
+        let rows = build(&b, &[dune], &[], &Held::new(), Clock { unix_s: NOW, utc_offset_s: 14 * 3_600 });
         assert_eq!((rows[0].at, crate::watchlist::ymd_of_unix_days(rows[0].day).as_str()), (0, "2026-12-26"));
     }
 
     #[test]
-    fn only_the_next_thirty_days_are_listed() {
-        let days = [("2026-12-22", "", "", 1, 1), ("2026-12-23", "", "", 1, 2), ("2027-01-21", "", "", 1, 4), ("2027-01-22", "", "", 1, 6)];
-        let s = schedule(vec![wire(7, "Dune", "11", &days)]);
-        let library = Library { shows: vec![show("1", "Dune", Some("11"))], ..Default::default() };
-        let numbers: Vec<i32> = build(&s, &library, &[], NOW, RIYADH).iter().map(|r| r.number).collect();
-        assert_eq!(numbers, [2, 4]);
+    fn the_calendar_lists_thirty_days_and_a_show_lists_everything() {
+        let days = [("2026-12-20", "", "", 1, 1), ("2026-12-23", "", "", 1, 2), ("2027-01-21", "", "", 1, 4), ("2027-05-22", "", "", 1, 6)];
+        let dune = show("1", "Dune", Some("11"));
+        let b = book(&[(7, dune.want.clone(), &days)]);
+        let numbers = |rows: Vec<Row>| rows.iter().map(|r| r.number).collect::<Vec<_>>();
+        assert_eq!(numbers(build(&b, &[dune.clone()], &[], &Held::new(), RIYADH)), [2, 4]);
+        assert_eq!(numbers(build_show(&b, &dune, &Held::new(), RIYADH)), [2, 4, 6]);
     }
 
     #[test]
-    fn an_id_decides_and_a_name_needs_its_year() {
-        let one = [("2026-12-26", "", "", 1, 1)];
-        let s = schedule(vec![wire(7, "The Office", "11", &one), wire(8, "The Office", "22", &one), wire(9, "Dark", "null", &one)]);
-        let find = |tvdb, title, year| {
-            Matcher::new(&s.shows).find(tvdb, None, title, year).map(|i| s.shows[i].id)
-        };
-        assert_eq!(find(Some("22"), "Das Büro", 0), Some(8), "the id wins over any name");
-        assert_eq!(find(None, "The Office", 2024), None, "two shows share the name and the year");
-        assert_eq!(find(Some("33"), "The Office", 2024), None, "another id is another show");
-        assert_eq!(find(Some("33"), "DARK (2024)", 2025), Some(9), "the schedule has no id for it");
-        assert_eq!(find(None, "Dark", 2017), None, "another year is another show");
-        assert_eq!(find(None, "Dark", 0), None, "no year is not certain");
+    fn ids_are_asked_first_and_a_known_show_by_its_number() {
+        let w = Want { imdb: Some("tt1".into()), ..want("Dark & Co (2024)", Some("22")) };
+        let urls = |known| w.asks(known).iter().map(|a| a.url().trim_start_matches(API).to_owned()).collect::<Vec<_>>();
+        assert_eq!(urls(None), ["/lookup/shows?thetvdb=22", "/lookup/shows?imdb=tt1", "/search/shows?q=Dark%20%26%20Co"]);
+        let known = Entry { show: Some(AirShow { id: 9, ..Default::default() }), ..Default::default() };
+        assert_eq!(urls(Some(&known)), ["/shows/9"]);
+        assert_eq!(Want { year: 0, ..want("Dark", None) }.key(), None, "a name without a year is not certain");
+    }
+
+    #[test]
+    fn a_name_needs_its_year_and_must_be_the_only_one() {
+        let ask = Ask::Named(String::new());
+        let list = |shows: &[String]| format!("[{}]", shows.iter().map(|s| format!(r#"{{"score":1,"show":{s}}}"#)).collect::<Vec<_>>().join(","));
+        let find = |w: &Want, shows: &[String]| w.read(&ask, list(shows).as_bytes()).map(|(s, _)| s.id);
+        let office = [wire_show(7, "The Office", "11", false), wire_show(8, "The Office", "22", false)];
+        assert_eq!(find(&want("The Office", None), &office), None, "two shows share the name and the year");
+        assert_eq!(find(&want("The Office", Some("33")), &office), None, "another id is another show");
+        let dark = [wire_show(9, "Dark", "null", true), wire_show(10, "Dark Matter", "4", true)];
+        assert_eq!(find(&Want { year: 2025, ..want("DARK (2024)", Some("33")) }, &dark), Some(9), "it has no id there");
+        assert_eq!(find(&Want { year: 2017, ..want("Dark", None) }, &dark), None, "another year is another show");
+    }
+
+    #[test]
+    fn a_show_answer_says_whether_an_episode_is_announced() {
+        let w = want("Das B\u{fc}ro", Some("22"));
+        let ask = &w.asks(None)[0];
+        let (show, next) = w.read(ask, wire_show(8, "The Office", "22", true).as_bytes()).expect("the id wins over any name");
+        assert_eq!((show.id, show.year, show.channel.as_str(), next), (8, 2024, "HBO", true));
+        assert!(!w.read(ask, wire_show(8, "The Office", "22", false).as_bytes()).unwrap().1);
+        assert_eq!(w.read(ask, b"null"), None);
+        assert_eq!(read_airings(b"<html>", NOW), None);
+    }
+
+    #[test]
+    fn an_answer_stands_for_a_week_and_an_ended_shows_for_longer() {
+        let w = want("Dune", Some("11"));
+        let mut b = book(&[(48, w.clone(), &[])]);
+        assert!(!b.owes(&w, NOW + 6 * DAY_S, false) && b.owes(&w, NOW + 7 * DAY_S, false));
+        assert!(b.owes(&w, NOW + DAY_S, true), "its own page asks again after a day");
+        b.put(&w, Entry { asked_at: NOW, show: Some(AirShow { ended: true, ..Default::default() }), airings: Vec::new() });
+        assert!(!b.owes(&w, NOW + 30 * DAY_S, true));
+        assert!(b.owes(&want("Other", Some("12")), NOW, false));
+        assert!(!b.owes(&Want::default(), NOW, false), "nothing certain to ask");
+    }
+
+    #[test]
+    fn todays_episode_stays_after_it_has_aired() {
+        let w = want("Dune", Some("11"));
+        let mut b = book(&[(7, w.clone(), &[("2026-12-23", "", "", 1, 1), ("2026-12-30", "", "", 1, 2)])]);
+        b.put(&w, Entry { asked_at: NOW + 60, show: Some(AirShow { id: 7, ..Default::default() }), airings: Vec::new() });
+        assert_eq!(b.get(&w).unwrap().airings.iter().map(|a| a.number).collect::<Vec<_>>(), [1]);
     }
 
     #[test]
     fn a_season_released_together_is_one_line() {
-        let s = schedule(vec![wire(7, "Dune", "11", &[
+        let dune = show("1", "Dune", Some("11"));
+        let b = book(&[(7, dune.want.clone(), &[
             ("2026-12-26", "", "", 3, 1), ("2026-12-26", "", "", 3, 2), ("2026-12-26", "", "", 3, 3), ("2026-12-27", "", "", 3, 4),
         ])]);
-        let library = Library { shows: vec![show("1", "Dune", Some("11"))], ..Default::default() };
-        let rows = build(&s, &library, &[], NOW, RIYADH);
+        let rows = build(&b, &[dune], &[], &Held::new(), RIYADH);
         let spans: Vec<_> = rows.iter().map(|r| (r.number, r.last, r.episode.as_str())).collect();
         assert_eq!(spans, [(1, 3, ""), (4, 4, "Ep 4")]);
     }
 
     #[test]
-    fn mine_is_what_is_watched_or_on_the_watchlist() {
-        let one = [("2026-12-26", "", "", 1, 1)];
-        let s = schedule(vec![wire(1, "A", "1", &one), wire(2, "B", "2", &one), wire(3, "C", "3", &one), wire(4, "D", "4", &one)]);
-        let library = Library {
-            shows: vec![
-                LibraryShow { watching: true, ..show("a", "A", Some("1")) },
-                LibraryShow { guid: "plex://show/b".into(), ..show("b", "B", Some("2")) },
-                show("c", "C", Some("3")),
-            ],
-            ..Default::default()
-        };
+    fn a_show_on_two_servers_and_on_the_watchlist_is_listed_once() {
+        let one: &[Ep<'_>] = &[("2026-12-26", "", "", 1, 1)];
+        let library = [
+            LibraryShow { guid: "plex://show/a".into(), ..show("a", "A", Some("1")) },
+            LibraryShow { rk: "a2".into(), ..show("a2", "A", None) },
+        ];
         let wished = [
-            Wished { guid: "plex://show/b".into(), title: "Other".into(), ..Default::default() },
+            Wished { guid: "plex://show/a".into(), title: "Other".into(), year: 2024, ..Default::default() },
             Wished { guid: "plex://show/d".into(), title: "D".into(), year: 2024, hex: [9; 12], ..Default::default() },
         ];
-        let rows = build(&s, &library, &wished, NOW, RIYADH);
-        let mine: Vec<_> = rows.iter().map(|r| (r.show.as_str(), r.mine)).collect();
-        assert_eq!(mine, [("A", true), ("B", true), ("C", false), ("D", true)]);
-        assert_eq!(rows[3].target, Target::Catalog { hex: [9; 12] });
-        assert_eq!(rows[1].target, Target::Library { sid: sid(), rk: "b".into() });
+        let b = book(&[(1, library[0].want.clone(), one), (1, library[1].want.clone(), one), (4, wished[1].want(), one)]);
+        assert_eq!(wants(&library, &wished).len(), 3, "the Watchlist title in the library is not asked again");
+        let rows = build(&b, &library, &wished, &Held::new(), RIYADH);
+        assert_eq!(rows.iter().map(|r| r.show.as_str()).collect::<Vec<_>>(), ["A", "D"]);
+        assert_eq!(rows[0].target, Target::Library { sid: ServerId::UNSET, rk: "a".into() });
+        assert_eq!(rows[1].target, Target::Catalog { hex: [9; 12] });
     }
 
     #[test]
-    fn an_episode_already_held_is_marked_and_is_not_the_next_one() {
-        let s = schedule(vec![wire(7, "Dune", "11", &[("2026-12-23", "", "", 1, 1), ("2026-12-30", "", "", 1, 2)])]);
-        let library = Library {
-            shows: vec![show("1", "Dune", Some("11")), LibraryShow { watching: true, ..show("9", "Dune", Some("11")) }],
-            held: HashSet::from([(sid(), "1".to_owned(), 1, 1)]),
-        };
-        let rows = build(&s, &library, &[], NOW, RIYADH);
-        assert_eq!(rows.iter().map(|r| r.on_plex).collect::<Vec<_>>(), [true, false]);
-        assert_eq!(rows[0].target, Target::Library { sid: sid(), rk: "9".into() }, "the copy being watched opens");
-        let view = CalendarView { rows: Arc::new(rows), ..Default::default() };
-        assert_eq!(view.next_episode(sid(), "1").map(|r| r.number), Some(2));
-        assert_eq!(view.next_episode(sid(), "2"), None);
+    fn only_an_episode_that_has_aired_can_be_on_a_server() {
+        let dune = show("1", "Dune", Some("11"));
+        let b = book(&[(7, dune.want.clone(), &[("2026-12-23", "", "", 1, 1), ("2026-12-30", "", "", 1, 2)])]);
+        // The server holds a stand-in for the second one already.
+        let held = Held::from([(ServerId::UNSET, "1".to_owned(), 1, 1), (ServerId::UNSET, "1".to_owned(), 1, 2)]);
+        let rows = build(&b, &[dune], &[], &held, RIYADH);
+        assert_eq!(rows.iter().map(|r| (r.aired, r.on_plex)).collect::<Vec<_>>(), [(true, true), (false, false)]);
     }
 
     #[test]
-    fn the_saved_copy_reads_back_and_a_damaged_one_is_refused() {
-        let s = schedule(vec![wire(7, "Dune", "11", &[("2026-12-26", "", "", 1, 1)])]);
-        assert_eq!(Schedule::from_json(&s.to_json()), Some(s.clone()));
-        assert_eq!(Schedule::from_json(b"{}"), None);
-        let torn = Schedule { shows: Vec::new(), ..s };
-        assert_eq!(Schedule::from_json(&torn.to_json()), None, "an episode of a show that is not there");
-        assert_eq!(Schedule::parse(b"<html>", NOW), None);
+    fn the_saved_copy_reads_back_and_another_versions_is_refused() {
+        let b = book(&[(7, want("Dune", Some("11")), &[("2026-12-26", "", "", 1, 1)])]);
+        assert_eq!(Book::from_json(&b.to_json()), Some(b));
+        assert_eq!(Book::from_json(b"{}"), None);
+        assert_eq!(Book::from_json(br#"{"version":1,"fetched_at":1,"shows":[],"airings":[]}"#), None);
     }
 }

@@ -13,7 +13,7 @@
 //! crate enables it in `[dev-dependencies]` only, so no shipped build sees it.
 
 pub mod browse; // Library browse: per-section paged catalog (sparse store + off-thread page fetches)
-pub mod calendar; // upcoming episodes: the public schedule matched to the viewer's shows, a pure model
+pub mod calendar; // upcoming episodes: what the public TV database says of the viewer's shows, a pure model
 pub mod catalog; // the catalog page's discover record, Membership and Load (plan W6)
 pub mod collection; // collection page model: tag resolution, header metadata and paged members
 pub mod livetv; // DVR lineup and on-now guide, independent of Home

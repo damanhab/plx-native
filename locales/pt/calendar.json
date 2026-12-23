@@ -1,8 +1,6 @@
 {
   "calendar.page.title": "Calendário",
   "calendar.page.copy": "Datas de emissão de TVmaze.com",
-  "calendar.scope.mine": "As minhas séries",
-  "calendar.scope.all": "Todas as séries",
   "calendar.day.today": "Hoje",
   "calendar.day.tomorrow": "Amanhã",
   "calendar.day.header": "{weekday}, {date}",
@@ -18,6 +16,7 @@
   "calendar.state.loading": "A obter a programação…",
   "calendar.state.failed": "Não foi possível carregar a programação",
   "calendar.empty.mine": "Sem episódios novos nos próximos 30 dias",
-  "calendar.empty.all": "Sem episódios novos nos próximos 30 dias",
+  "calendar.empty.show": "Nenhum próximo episódio anunciado",
+  "calendar.show.title": "Próximos episódios",
   "calendar.show.next": "Próximo episódio: {day}"
 }

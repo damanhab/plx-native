@@ -7,14 +7,6 @@
     "value": "Air dates from TVmaze.com",
     "description": "Credit line beside the list on the calendar page. TVmaze.com is a website name; do not translate it."
   },
-  "calendar.scope.mine": {
-    "value": "My shows",
-    "description": "Tab on the calendar page: only the shows the user is watching or has on the Watchlist."
-  },
-  "calendar.scope.all": {
-    "value": "All shows",
-    "description": "Tab on the calendar page: every TV show in the user's libraries."
-  },
   "calendar.day.today": {
     "value": "Today",
     "description": "Heading over the episodes that air today."
@@ -84,9 +76,13 @@
     "value": "No new episodes in the next 30 days",
     "description": "Shown in place of the list when no watched or Watchlist show has an episode in the next 30 days."
   },
-  "calendar.empty.all": {
-    "value": "No new episodes in the next 30 days",
-    "description": "Shown in place of the list when no show in the libraries has an episode in the next 30 days."
+  "calendar.empty.show": {
+    "value": "No upcoming episodes announced",
+    "description": "Shown in place of the list when a TV show has no announced episode."
+  },
+  "calendar.show.title": {
+    "value": "Upcoming episodes",
+    "description": "Title of the page listing every announced episode of one TV show."
   },
   "calendar.show.next": {
     "value": "Next episode: {day}",
