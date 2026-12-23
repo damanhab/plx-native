@@ -3,6 +3,7 @@
 use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
+use plx_base::testnet::{accept_client, CLIENT_WAIT};
 
 #[test]
 fn drain_available_returns_immediately_when_the_body_is_already_done() {
@@ -85,7 +86,8 @@ fn incomplete_chunked_trailers_do_not_reuse_the_fd() {
     std::thread::scope(|sc| {
         sc.spawn(|| {
             for _ in 0..2 {
-                let Ok((mut s, _)) = srv.accept() else { return };
+                let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+                let _ = s.set_read_timeout(Some(CLIENT_WAIT));
                 accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let mut buf = [0u8; 1024];
                 let _ = s.read(&mut buf);
@@ -141,7 +143,8 @@ fn chunked_drain_completes_trailers_split_across_two_writes() {
     let first_drain = std::sync::Barrier::new(2);
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            let Ok((mut s, _)) = srv.accept() else { return };
+            let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s.set_read_timeout(Some(CLIENT_WAIT));
             accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
@@ -226,7 +229,8 @@ fn chunked_drain_completes_trailers_split_after_field_before_blank_line() {
     let first_drain = std::sync::Barrier::new(2);
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            let Ok((mut s, _)) = srv.accept() else { return };
+            let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s.set_read_timeout(Some(CLIENT_WAIT));
             accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
@@ -310,7 +314,8 @@ fn chunked_drain_returns_immediately_when_the_peer_stalls_after_a_partial_chunk(
     let ready = std::sync::Barrier::new(2);
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            let Ok((mut s, _)) = srv.accept() else { return };
+            let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s.set_read_timeout(Some(CLIENT_WAIT));
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
             let _ =
@@ -352,7 +357,8 @@ fn chunked_drain_does_not_block_waiting_for_the_next_size_line() {
     let port = srv.local_addr().unwrap().port();
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            let Ok((mut s, _)) = srv.accept() else { return };
+            let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s.set_read_timeout(Some(CLIENT_WAIT));
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
             let _ = s.write_all(
@@ -396,7 +402,8 @@ fn mid_body_eof_is_a_transport_error() {
     let port = srv.local_addr().unwrap().port();
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            let Ok((mut s, _)) = srv.accept() else { return };
+            let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s.set_read_timeout(Some(CLIENT_WAIT));
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nABCDEFGH");
@@ -432,7 +439,8 @@ fn drain_mid_body_eof_is_a_transport_error() {
     let port = srv.local_addr().unwrap().port();
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            let Ok((mut s, _)) = srv.accept() else { return };
+            let (mut s, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s.set_read_timeout(Some(CLIENT_WAIT));
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nABCDEFGH");
@@ -496,3 +504,130 @@ fn a_read_after_the_drain_consumed_the_last_chunk_is_a_clean_end() {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nABCDEFGH\r\n0\r\n\r\n",
     );
 }
+
+#[test]
+fn hs_next_chunk_rejects_oversized_hex_chunk_size_without_overflow() {
+    let parse_buffered = |line: &[u8]| -> Result<Option<i64>, c_int> {
+        let mut hs = http_stream_boxed();
+        hs.buf[..line.len()].copy_from_slice(line);
+        hs.bpos = 0;
+        hs.blen = line.len() as c_int;
+        unsafe { hs_next_chunk(&mut *hs, Some(Instant::now()), &mut Pacer::new(&mut NoCheckpoint)) }
+    };
+
+    // 13 hex digits is the maximum valid chunk-size line (fits in i64 without overflow).
+    assert_eq!(parse_buffered(b"fffffffffffff\r\n"), Ok(Some(0x000f_ffff_ffff_ffff)));
+    // 14 hex digits exceeds the digit cap.
+    assert_eq!(parse_buffered(b"10000000000000\r\n"), Err(-1));
+    // 17 hex digits would overflow i64 (panic in debug, wrap in release) if unbounded.
+    assert_eq!(parse_buffered(b"fffffffffffffffff\r\n"), Err(-1));
+}
+
+#[test]
+fn oversized_chunk_size_line_fails_read_and_drain_and_closes_stream() {
+    let malformed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\nABCDEFGH\r\n0\r\n\r\n";
+
+    // Blocking read path: rejection discards unread framing and stays failed across repeat reads/drains.
+    with_keepalive_listener(
+        |port, _, _| {
+            let host = std::ffi::CString::new("127.0.0.1").unwrap();
+            let path = std::ffi::CString::new("/bad-read").unwrap();
+            let mut hs = http_stream_boxed();
+            assert_eq!(
+                http_open(&mut *hs, host.as_ptr(), port as c_int, path.as_ptr(), std::ptr::null(), "GET"),
+                0
+            );
+            let mut dst = [0u8; 32];
+            let n = http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int);
+            assert_eq!(n, -1, "oversized chunk-size line must fail http_read");
+            assert_eq!(hs.keep_alive, 0, "malformed chunk framing must disable keep-alive");
+            assert!(hs.fd() < 0, "malformed chunk framing must close the stream");
+            assert_eq!(hs.bpos, hs.blen, "unread buffered framing must be discarded");
+            assert_eq!(
+                http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int),
+                -1,
+                "repeat http_read after framing rejection must keep failing"
+            );
+            assert_eq!(
+                http_drain_available(&mut *hs, &mut dst),
+                -1,
+                "subsequent http_drain_available after framing rejection must keep failing"
+            );
+            http_close(&mut *hs);
+        },
+        malformed,
+    );
+
+    // Non-blocking drain path: rejection discards unread framing and stays failed across repeat drains/reads.
+    with_keepalive_listener(
+        |port, _, _| {
+            let host = std::ffi::CString::new("127.0.0.1").unwrap();
+            let path = std::ffi::CString::new("/bad-drain").unwrap();
+            let mut hs = http_stream_boxed();
+            assert_eq!(
+                http_open(&mut *hs, host.as_ptr(), port as c_int, path.as_ptr(), std::ptr::null(), "GET"),
+                0
+            );
+            let mut dst = [0u8; 32];
+            let n = http_drain_available(&mut *hs, &mut dst);
+            assert_eq!(n, -1, "oversized chunk-size line must fail http_drain_available");
+            assert_eq!(hs.keep_alive, 0, "malformed chunk framing must disable keep-alive");
+            assert!(hs.fd() < 0, "malformed chunk framing must close the stream");
+            assert_eq!(hs.bpos, hs.blen, "unread buffered framing must be discarded");
+            assert_eq!(
+                http_drain_available(&mut *hs, &mut dst),
+                -1,
+                "repeat http_drain_available after framing rejection must not parse leftover hex"
+            );
+            assert_eq!(
+                http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int),
+                -1,
+                "subsequent http_read after framing rejection must keep failing"
+            );
+            http_close(&mut *hs);
+        },
+        malformed,
+    );
+
+    // Reopening the same HttpStream after framing rejection clears the latch.
+    use std::io::{Read, Write};
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let (mut s1, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s1.set_read_timeout(Some(CLIENT_WAIT));
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(malformed);
+            let _ = s1.shutdown(std::net::Shutdown::Write);
+
+            let (mut s2, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s2.set_read_timeout(Some(CLIENT_WAIT));
+            let _ = s2.read(&mut buf);
+            let _ = s2.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nGOOD\r\n0\r\n\r\n",
+            );
+        });
+        let host = std::ffi::CString::new("127.0.0.1").unwrap();
+        let path = std::ffi::CString::new("/reopen").unwrap();
+        let mut hs = http_stream_boxed();
+        assert_eq!(
+            http_open(&mut *hs, host.as_ptr(), port as c_int, path.as_ptr(), std::ptr::null(), "GET"),
+            0
+        );
+        let mut dst = [0u8; 32];
+        assert_eq!(http_drain_available(&mut *hs, &mut dst), -1);
+        assert_eq!(http_drain_available(&mut *hs, &mut dst), -1);
+        assert_eq!(
+            http_open(&mut *hs, host.as_ptr(), port as c_int, path.as_ptr(), std::ptr::null(), "GET"),
+            0,
+            "a subsequent http_open on the same HttpStream must clear framing_failed"
+        );
+        let got = http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int);
+        assert_eq!(got, 4);
+        assert_eq!(&dst[..4], b"GOOD");
+        http_close(&mut *hs);
+    });
+}
+

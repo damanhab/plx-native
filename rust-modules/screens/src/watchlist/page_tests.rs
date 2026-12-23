@@ -4,7 +4,7 @@
 use plx_base::fontcov::advances::ShippedMeasure;
 use plx_data::watchlist::model::TileState;
 use plx_machine::machine::Measure;
-use plx_platform::i18n::{language_on_this_thread_for_test, msg, Preference, SHIPPED};
+use plx_os::i18n::{language_on_this_thread_for_test, msg, Preference, SHIPPED};
 use plx_ui::fit::HEADROOM;
 use plx_ui::theme;
 
@@ -216,17 +216,38 @@ fn a_committed_press_on_the_strip_is_a_tab_request() {
     assert_eq!((pushes, requests(fx)), (1, vec![]), "the matched tile opens its Detail once, and nothing else");
 }
 
-/// **BACK leaves the page as a request** (the application takes it to Home), not a content pop.
-#[test]
-fn back_is_a_request() {
+fn back_key() -> plx_ui::screen::ScreenEvent<super::cards_harness::WatchHost> {
     use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source, Tick};
-    let mut h = Harness::new(tiles(3));
-    let (fx, _) = h.step_fx(plx_ui::screen::ScreenEvent::Input(InputEvent {
+    plx_ui::screen::ScreenEvent::Input(InputEvent {
         at: Tick { ms: 0, dt_us: 0 },
         source: Source::Script,
         kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
-    }));
+    })
+}
+
+/// **BACK leaves the page as a request** (the application takes it to Home), not a content pop.
+#[test]
+fn back_is_a_request() {
+    let mut h = Harness::new(tiles(3));
+    let (fx, _) = h.step_fx(back_key());
     assert_eq!(requests(fx), vec![WatchlistOut::Back]);
+}
+
+/// **BACK from down the list raises the first-row card from rest**, as UP does, though the seat it makes is
+/// delivered as a restore.
+#[test]
+fn back_to_the_top_raises_the_first_row_card_over_frames() {
+    use plx_ui::cards::conformance::CardHarness;
+    let mut h = Harness::new(tiles(40));
+    h.focus_index(20);
+    h.run(120);
+    let top = h.screen.elem_at(2).unwrap();
+    h.step(back_key());
+    h.run(1); // the app ticks between the key and the seat it asks for
+    h.focus_elem(top, plx_ui::screen::By::Restore);
+    let grown: Vec<f32> = (0..12).map(|_| { h.run(1); h.scale(top).unwrap() }).collect();
+    assert!(grown[0] < h.focus_scale() - 1.0e-3, "not lifted whole on the first frame: {grown:?}");
+    assert!(grown.windows(2).all(|w| w[1] >= w[0] - 1.0e-3), "and only ever grows: {grown:?}");
 }
 
 /// **The read-out follows the list's state, never the tile count alone.**
@@ -427,6 +448,7 @@ fn the_menu_surface_is_glass_and_rows_and_draws_no_pill_of_its_own() {
             tick: Tick { ms, dt_us: 16_667 },
             measure: &plx_ui::fixture::FixtureMeasure,
             press: PressRead::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             focus: FocusRead::default(),
             owner: InputOwner::Entry(entry),
         };
@@ -441,6 +463,7 @@ fn the_menu_surface_is_glass_and_rows_and_draws_no_pill_of_its_own() {
             tick: Tick { ms: 0, dt_us: 16_667 },
             measure: &plx_ui::fixture::FixtureMeasure,
             press: PressRead::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             focus: FocusRead { current: Some(FocusKey { entry, elem: 0 }), ..Default::default() },
             owner: InputOwner::Entry(entry),
         };
@@ -689,18 +712,18 @@ fn the_count_is_all_or_shown_of_total_and_absent_off_the_landed_list() {
 #[test]
 fn a_remove_lowers_the_count_when_the_landing_starts() {
     use plx_ui::cards::conformance::{CardHarness, Landing};
-    use plx_ui::containers::modal::{set_veil, CLOSING_GONE};
+    use plx_ui::containers::modal::CLOSING_GONE;
     let mut h = Harness::new(tiles(12));
     h.focus_index(2);
     assert_eq!(h.screen.count(), Some(Count::All(12)));
-    set_veil(1.0);
+    h.modal.veil = 1.0;
     h.landing(Landing::RemoveFocused).unwrap();
     assert_eq!(h.screen.tiles().len(), 11, "premise: committed");
     for frame in 0..30 {
         h.run(1);
         assert_eq!(h.screen.count(), Some(Count::All(12)), "frame {frame}: the menu is still up");
     }
-    set_veil(CLOSING_GONE * 0.5);
+    h.modal.veil = CLOSING_GONE * 0.5;
     let mut lowered_at_start = false;
     for frame in 0..40 {
         h.run(1);
@@ -713,7 +736,7 @@ fn a_remove_lowers_the_count_when_the_landing_starts() {
         }
     }
     assert!(lowered_at_start, "the landing began and the count followed");
-    set_veil(0.0);
+    h.modal.veil = 0.0;
 }
 
 /// **A Remove holds the colour wash until the grid's landing ends.** The wash eases one 8-bit step
@@ -723,8 +746,7 @@ fn a_remove_lowers_the_count_when_the_landing_starts() {
 #[test]
 fn a_remove_holds_the_wash_target_until_the_landing_ends() {
     use plx_ui::cards::conformance::{CardHarness, Landing};
-    use plx_ui::containers::modal::set_veil;
-    set_veil(0.0);
+    // This harness owns an explicit unveiled ModalRead from construction.
     let mut rows = tiles(12);
     for (i, t) in rows.iter_mut().enumerate() {
         let c = 20 + 15 * i as u8;
@@ -761,9 +783,7 @@ fn a_remove_holds_the_wash_target_until_the_landing_ends() {
 #[test]
 fn the_ease_after_a_remove_is_about_half_the_ordinary_one() {
     use plx_ui::cards::conformance::{CardHarness, Landing};
-    use plx_ui::containers::modal::set_veil;
     use plx_ui::widgets::PageGround;
-    set_veil(0.0);
     let mut rows = tiles(12);
     for (i, t) in rows.iter_mut().enumerate() {
         let c = if i % 2 == 0 { 10 } else { 245 };
@@ -827,8 +847,7 @@ fn the_ease_after_a_remove_is_about_half_the_ordinary_one() {
 #[test]
 fn an_unveiled_remove_lowers_the_count_with_its_first_step() {
     use plx_ui::cards::conformance::{CardHarness, Landing};
-    use plx_ui::containers::modal::set_veil;
-    set_veil(0.0);
+    // This harness owns an explicit unveiled ModalRead from construction.
     let mut h = Harness::new(tiles(12));
     h.focus_index(2);
     h.landing(Landing::RemoveFocused).unwrap();
@@ -852,7 +871,7 @@ fn the_shape_follows_the_write_order() {
 #[test]
 fn a_remove_changes_nothing_on_the_grid_until_the_landing_starts() {
     use plx_ui::cards::conformance::CardHarness;
-    use plx_ui::containers::modal::{set_veil, CLOSING_GONE};
+    use plx_ui::containers::modal::CLOSING_GONE;
     let mut h = Harness::new(tiles(14));
     h.focus_index(2);
     h.run(60);
@@ -862,7 +881,7 @@ fn a_remove_changes_nothing_on_the_grid_until_the_landing_starts() {
     // every word the frame draws and where: the focus caption (title and year line) among them
     let words_before = h.draw_texts();
     assert!(words_before.iter().any(|(w, _)| w == "2002"), "premise: the removed title's caption is drawn: {words_before:?}");
-    set_veil(1.0);
+    h.modal.veil = 1.0;
     let guid = h.screen.tiles()[h.screen.index_of(removed).unwrap()].row.guid.clone();
     h.screen.input(WatchlistIn::Removed(guid));
     for frame in 0..30 {
@@ -892,7 +911,7 @@ fn a_remove_changes_nothing_on_the_grid_until_the_landing_starts() {
             assert!((s - want).abs() < 1e-3, "frame {frame}: card {e} rescaled under the menu: {want} -> {s}");
         }
     }
-    set_veil(CLOSING_GONE * 0.5);
+    h.modal.veil = CLOSING_GONE * 0.5;
     let now = h.focused().unwrap();
     let mut last = 1.0f32;
     let mut rose = false;
@@ -907,7 +926,7 @@ fn a_remove_changes_nothing_on_the_grid_until_the_landing_starts() {
     }
     assert!(rose && (last - h.focus_scale()).abs() < 1e-3, "the new focus rose once to the pop and rests there");
     assert!(moved, "the landing's start moved the caption to the new focus");
-    set_veil(0.0);
+    h.modal.veil = 0.0;
 }
 
 /// **A mounted harness does not follow the process-wide Under posters cell.** The grid sizes the
@@ -921,7 +940,7 @@ fn a_remove_changes_nothing_on_the_grid_until_the_landing_starts() {
 /// puts them.
 #[test]
 fn the_harness_sizes_its_band_from_its_own_pin_not_from_the_live_setting() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails};
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder};
     use plx_ui::cards::conformance::CardHarness;
     /// Puts the live cell back on its default, a panic included.
     struct Live;
@@ -944,7 +963,7 @@ fn the_harness_sizes_its_band_from_its_own_pin_not_from_the_live_setting() {
         (h.screen.band_h(), h.drawn_rect(below, 1.0).unwrap().y)
     };
     let default = settled(UnderPosters::DEFAULT);
-    let two_lines = settled(UnderPosters { title: true, details: UnderPostersDetails::Genre, sort_value: false, online_art: false });
+    let two_lines = settled(UnderPosters { title: true, details: UnderPostersLadder::Genre.movie_parts(), show_details: UnderPostersLadder::Genre.show_parts(), sort_value: false, online_art: false });
     assert_eq!(default.0, Some(80.0), "premise: the default opens one line of band");
     assert_eq!(two_lines, default, "the live cell held two lines (112 px) and the harness followed it: (band, y of a lower card)");
 }
@@ -994,8 +1013,7 @@ fn coloured(n: usize, bare: &[usize]) -> Vec<super::page::WatchTile> {
 #[test]
 fn a_remove_never_passes_the_wash_through_neutral() {
     use plx_ui::cards::conformance::{CardHarness, Landing};
-    use plx_ui::containers::modal::set_veil;
-    set_veil(0.0);
+    // This harness owns an explicit unveiled ModalRead from construction.
     let flat = [theme::SURFACE_APP; 4];
     let mut h = Harness::new(coloured(12, &[3]));
     h.focus_index(2);
@@ -1024,8 +1042,7 @@ fn a_remove_never_passes_the_wash_through_neutral() {
 #[test]
 fn a_filter_never_passes_the_wash_through_neutral_or_another_title() {
     use plx_machine::machine::{EntryId, FocusKey};
-    use plx_ui::containers::modal::set_veil;
-    set_veil(0.0);
+    // This harness owns an explicit unveiled ModalRead from construction.
     let flat = [theme::SURFACE_APP; 4];
     let mut h = Harness::new(coloured(9, &[]));
     h.focus_index(2);
@@ -1309,4 +1326,232 @@ fn the_header_row_is_built_once_per_key_not_once_per_question() {
     h.run(30);
     h.draw();
     assert_eq!(h.screen.probe_header_builds(), built + 1, "and the frames after it build none");
+}
+
+/// **The Sort & Filter menu's accessibility ids:** each of its ten rows is named by what it
+/// chooses (`watchlist_menu.sort_title`), not by its draw position, and the view conforms.
+#[test]
+fn the_options_menu_rows_answer_their_names() {
+    assert!(!watchlist_menu_conforms().is_empty());
+}
+
+/// The Sort & Filter menu opened over three tiles, run through the id conformance with the id
+/// asserts above (`AppArg::WatchlistMenu`; the coverage table calls this, and so does the test above).
+pub(crate) fn watchlist_menu_conforms() -> plx_ui::a11y::Namespaces {
+    use plx_ui::a11y::conform;
+    let mut namespaces = Vec::new();
+    use super::cards_harness::{WatchHost, ENTRY};
+    use super::menu::WatchlistMenuScreen;
+    use super::options::OptionsRow;
+    use plx_machine::machine::EntryId;
+    use plx_ui::a11y::{A11yPath, Role};
+    use plx_ui::screen::Focusable;
+    let h = Harness::new(tiles(3));
+    let arg = crate::registry::WatchlistMenuArg {
+        host: ENTRY,
+        options: WatchlistOptionsState::default(),
+        anchor: [100.0f32, 100.0, 300.0, 60.0].map(f32::to_bits),
+    };
+    let mut menu = WatchlistMenuScreen::new(EntryId(ENTRY.0 + 1), arg);
+    let cx = h.cx();
+    // the rows are laid out once the menu has opened, which its Mount does: a row that is not in
+    // the panel yet has no place
+    {
+        use plx_machine::machine::{Effects, InstanceId, Machine, MachineId, ScreenEvent};
+        let mut present = plx_machine::present::Present::new();
+        let mut out = Vec::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(10)), &mut present);
+        Machine::<WatchHost>::step(&mut menu, &ScreenEvent::Mount, &cx, &mut fx);
+    }
+    namespaces.push(conform::<WatchHost, _>(&menu, &cx));
+    for (i, row) in OptionsRow::ALL.iter().enumerate() {
+        let id = A11yPath::parse_relative(row.a11y_name()).expect("a plain row name");
+        assert_eq!(Focusable::<WatchHost>::a11y_find(&menu, &id, &cx), Some(i as u32), "{}", row.a11y_name());
+        let a = Focusable::<WatchHost>::a11y(&menu, &(i as u32), &cx).expect("every row projects");
+        assert_eq!(a.role, Role::Row);
+        assert_eq!(a.label.as_deref(), Some(row.label()));
+    }
+    let sort_title = A11yPath::parse_relative("sort_title").unwrap();
+    assert_eq!(Focusable::<WatchHost>::a11y_find(&menu, &sort_title, &cx), Some(4), "Title is the fifth row");
+    namespaces
+}
+
+/// **The page's accessibility ids:** the header's one stop is `header.sort`, each title (the loaded
+/// ones and an off-screen one alike) is `grid.card.<i>` with its copy's ratingKey as the subject,
+/// the unreachable read-out's Try again is `status.retry` once it is up, and the view conforms.
+#[test]
+fn the_page_answers_its_ids_and_conforms() {
+    assert!(!watchlist_conforms().is_empty());
+}
+
+/// The Watchlist page over sixty tiles, run through the id conformance with the id asserts above
+/// (`AppArg::Watchlist`; the coverage table calls this, and so does the test above).
+pub(crate) fn watchlist_conforms() -> plx_ui::a11y::Namespaces {
+    use plx_ui::a11y::conform;
+    let mut namespaces = Vec::new();
+    use super::cards_harness::WatchHost;
+    use plx_ui::a11y::{A11yPath, Role};
+    use plx_ui::screen::Focusable;
+    let h = Harness::new(tiles(60));
+    let cx = h.cx();
+    namespaces.push(conform::<WatchHost, _>(&h.screen, &cx));
+    let rel = |id: &str| A11yPath::parse_relative(id).expect("a well-formed id");
+    let find = |id: &str| Focusable::<WatchHost>::a11y_find(&h.screen, &rel(id), &cx);
+    assert_eq!(find("header.sort"), Some(PILL_ELEM));
+    let sort = Focusable::<WatchHost>::a11y(&h.screen, &PILL_ELEM, &cx).expect("the pill projects");
+    assert_eq!((sort.path, sort.role), (rel("header.sort"), Role::Button));
+    for i in [0, 1, 17, 59] {
+        let elem = find(&format!("grid.card.{i}")).unwrap_or_else(|| panic!("card {i} resolves, on screen or not"));
+        let a = Focusable::<WatchHost>::a11y(&h.screen, &elem, &cx).expect("a card projects");
+        assert_eq!((a.path, a.role), (rel(&format!("grid.card.{i}")), Role::Card));
+        assert_eq!(a.subject.as_deref(), Some((100 + i).to_string().as_str()), "the subject is the copy's ratingKey");
+        assert!(a.loaded);
+    }
+    assert_eq!(find("grid.card.60"), None, "one past the end");
+    assert_eq!(find("status.retry"), None, "the read-out is not up");
+    assert_eq!(find("grid.0"), None, "a card is `grid.card.<i>`");
+    namespaces
+}
+
+/// **The Watchlist comes back from a glass menu without damaging itself.** The BACK commit
+/// delivers `Uncover`, then `Enter(Restored)` and a `FocusMoved` onto the key the page already
+/// holds (`FocusEngine::enter`), to the host page; page damage raised by any of them retakes the
+/// frozen host snapshot on the close's first frame (14.9M GPU cycles against an 11.2M budget on the
+/// TV). What a covered page can have missed is its tiles and options (`rev`) and the Under posters
+/// setting (read at draw, so `step`'s head compares it): both still damage, once, and a page that
+/// ARRIVES (`Enter(Fresh)`) or a focus that really moves still paints.
+#[test]
+fn the_watchlist_raises_no_damage_coming_back_from_under_a_cover_unless_what_it_draws_changed() {
+    use crate::registry::captions::{PolicyPin, FIXTURE_TITLE_ON};
+    use plx_machine::machine::{Enter, FocusTarget, GroupId};
+    use plx_ui::screen::{By, ScreenEvent};
+    let _guard = plx_base::testlock::serial();
+    let mut h = Harness::new(tiles(6));
+    h.run(30);
+    // the account menu is opened from the profile chip, a control: focus stands on one when the
+    // dismissal re-enters the page (a focus held on a CARD is the grid's own `FocusMoved` damage,
+    // `cards::Grid::on`, which a same-key restore still raises)
+    h.focus_elem(PILL_ELEM, By::Dir);
+    h.run(30);
+    let held = h.focus.expect("premise: a control holds focus");
+
+    assert!(!h.damages(ScreenEvent::Cover), "control: a cover raises none");
+    assert!(!h.damages(ScreenEvent::Uncover), "an unchanged page has nothing to redraw on Uncover");
+    assert!(!h.damages(ScreenEvent::Enter(Enter::Restored)), "...nor on Enter(Restored)");
+    assert!(!h.damages(ScreenEvent::FocusMoved { from: Some(held), to: held, by: By::Restore }),
+        "...nor for the focus it already holds");
+
+    // the cards moved while covered: the tiles landed through `input`
+    h.screen.input(WatchlistIn::Rows(tiles(7)));
+    assert!(h.damages(ScreenEvent::Uncover), "a tile list that changed under the cover is redrawn");
+    assert!(!h.damages(ScreenEvent::Enter(Enter::Restored)), "...once");
+
+    // Settings changed Under posters while it covered the page
+    {
+        let _setting = PolicyPin::set(FIXTURE_TITLE_ON);
+        assert!(h.damages(ScreenEvent::Uncover), "a caption policy that changed under the cover is redrawn");
+        assert!(!h.damages(ScreenEvent::Enter(Enter::Restored)), "...once");
+    }
+    h.run(30);
+
+    // a focus that really moves, and a page that arrives, still paint
+    let next = h.screen.elem_at(1).expect("a second tile");
+    assert!(h.damages(ScreenEvent::FocusMoved { from: Some(held), to: h.key(next), by: By::Dir }));
+    assert!(h.damages(ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::ContainerGroup(GroupId(0)) })));
+}
+
+/// **The Sort & Filter menu follows its control**: the control rides the page, and a page that glides under the open menu (focus
+/// on the pill brings it home) moves it, so the menu takes the control's drawn plate from the dispatcher each frame
+/// (`Screen::opener_rect` -> `Menu::track_opener`) and grows out of, and drains back into, the pill where it stands. Red while the
+/// menu held the anchor it was opened with.
+#[test]
+fn the_sort_filter_menu_follows_its_pill_as_the_page_moves() {
+    use super::cards_harness::WatchHost;
+    use super::menu::WatchlistMenuScreen;
+    use plx_machine::machine::EntryId;
+    use plx_ui::screen::Screen;
+    let opened_at = plx_ui::Rect::new(1595.0, 146.0, 198.0, 60.0);
+    let arg = crate::registry::WatchlistMenuArg {
+        host: EntryId(2),
+        options: WatchlistOptionsState::default(),
+        anchor: [opened_at.x, opened_at.y, opened_at.w, opened_at.h].map(f32::to_bits),
+    };
+    let mut menu = WatchlistMenuScreen::new(EntryId(3), arg);
+    let plate = plx_ui::Rect::new(1600.0, 96.0, 188.0, 50.0);
+    Screen::<WatchHost>::opener_rect(&mut menu, plate);
+    assert_eq!(menu.glass_opener(), Some(plx_ui::widgets::focus_pill(plate)), "the glass grows out of the control where it is drawn now");
+}
+
+/// The page's image, as the route dip holds it up.
+fn dip_image() -> plx_machine::machine::PageImageRead {
+    plx_machine::machine::PageImageRead::held(super::cards_harness::ENTRY, plx_machine::machine::InstanceId(9))
+}
+
+/// **The first card of a page that opens lifts in view**: it rests under the route dip's image, which shows
+/// it so, and rises over frames once the page is live, as on the Library.
+#[test]
+fn the_first_card_of_an_opened_page_rises_once_the_dips_image_is_let_go() {
+    use plx_ui::cards::conformance::CardHarness;
+    use plx_ui::screen::ScreenEvent;
+    let mut h = Harness::new(tiles(12));
+    let first = h.screen.elem_at(0).unwrap();
+    h.page_image = dip_image();
+    h.step(ScreenEvent::Mount);
+    h.focus_index(0);
+    for frame in 0..40 {
+        h.run(1);
+        assert_eq!(h.scale(first), Some(1.0), "at rest under the image, frame {frame}");
+    }
+    h.page_image = Default::default();
+    let grown: Vec<f32> = (0..60).map(|_| { h.run(1); h.scale(first).unwrap() }).collect();
+    assert!(grown[0] < h.focus_scale() - 1.0e-3, "not lifted whole on the first frame: {grown:?}");
+    assert!((grown[59] - h.focus_scale()).abs() < 1.0e-3, "and it gets there: {grown:?}");
+}
+
+/// **A page that is left and returned to keeps its card lifted** under both dips' images: the rest is for a
+/// page that opens.
+#[test]
+fn the_card_of_a_page_left_and_returned_to_stays_lifted_under_the_dips_images() {
+    use plx_machine::machine::Enter;
+    use plx_ui::cards::conformance::CardHarness;
+    use plx_ui::screen::{By, ScreenEvent};
+    let mut h = Harness::new(tiles(12));
+    let first = h.screen.elem_at(0).unwrap();
+    h.step(ScreenEvent::Mount);
+    h.focus_index(0);
+    h.run(120);
+    let lifted = |h: &mut Harness, leg: &str| {
+        for frame in 0..20 {
+            h.run(1);
+            assert!((h.scale(first).unwrap() - h.focus_scale()).abs() < 1.0e-3, "{leg}, frame {frame}");
+        }
+    };
+    h.page_image = dip_image();
+    lifted(&mut h, "left");
+    h.step(ScreenEvent::Enter(Enter::Restored));
+    h.focus_elem(first, By::Restore);
+    lifted(&mut h, "returned to");
+    h.page_image = Default::default();
+    lifted(&mut h, "live");
+}
+
+/// **A page that returns and seats another card is not taken for one that opens**: the seat is the page's own
+/// `Enter(Fresh)`, and the card it names lifts under the image.
+#[test]
+fn a_returned_page_that_seats_another_card_lifts_it_under_the_dips_image() {
+    use plx_machine::machine::{Enter, FocusTarget};
+    use plx_ui::cards::conformance::CardHarness;
+    use plx_ui::screen::{By, ScreenEvent};
+    let mut h = Harness::new(tiles(12));
+    let [first, next] = [0, 1].map(|i| h.screen.elem_at(i).unwrap());
+    h.focus_index(0);
+    h.run(120);
+    h.page_image = dip_image();
+    h.step(ScreenEvent::Mount); // a page evicted while it was covered is built again on the way back
+    h.step(ScreenEvent::Enter(Enter::Restored));
+    h.focus_elem(first, By::Restore);
+    h.step(ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::Elem(h.key(next)) }));
+    h.focus_index(1);
+    h.run(120);
+    assert!((h.scale(next).unwrap() - h.focus_scale()).abs() < 1.0e-3, "{:?}", h.scale(next));
 }

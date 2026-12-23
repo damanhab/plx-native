@@ -46,8 +46,8 @@
 //! **Stand-ins.** Up Next and Skip replace the segments `up_next.replaces` names. Those segments keep
 //! their place in the layout (the others stay where they are) but draw and focus nothing; the stand-in
 //! lands on the union of their Discs-slot rects, at the edge `up_next.align` names, so the transport
-//! never jumps when a segment begins. Skip has TWO labels and so two widths: the state carries both
-//! rects ([`SkipKind`]).
+//! never jumps when a segment begins. Skip and Watch each have Intro/Credits labels: the state
+//! carries their rects and shares equal layouts ([`SkipKind`]).
 //!
 //! **Cost** ([`Cost`]) is REPORTED per state; the compile enforces nothing. The ceilings are the television's
 //! measured maxima per state class (`lint_cost`, I12), and the lint holds each state to them. Its terms: draw
@@ -57,7 +57,7 @@ use std::ffi::CString;
 
 use plx_machine::machine::Measure;
 use plx_media::player::text_style::HudBand;
-use plx_platform::i18n::{msg, LocaleContext};
+use plx_os::i18n::{msg, LocaleContext};
 use plx_ui::consts::{SAFE, SCR_H, SCR_W};
 use plx_ui::hstack::{Align, HStack, Item};
 use plx_ui::vstack::{Anchor, VStack};
@@ -102,6 +102,7 @@ pub struct AppLabels {
     pub watch_credits: String,
     /// the Skip pill over an intro
     pub skip_intro: String,
+    pub watch_intro: String,
     /// the Skip pill over credits
     pub skip_credits: String,
     /// the Info card's From the Beginning button
@@ -117,7 +118,7 @@ pub struct AppLabels {
 impl AppLabels {
     /// **The app's own strings in the language `cx` names**: the one constructor of [`AppLabels`], over the
     /// generated `msg::*_in(cx)` accessors. The language is an ARGUMENT, so nothing here reads the
-    /// process-wide current locale: the app layer passes `plx_platform::i18n::current()` when it compiles
+    /// process-wide current locale: the app layer passes `plx_os::i18n::current()` when it compiles
     /// (outside the draw, `player_hud::loaded`), the lint passes each shipped language's context.
     pub fn in_language(cx: &LocaleContext) -> AppLabels {
         AppLabels {
@@ -127,6 +128,7 @@ impl AppLabels {
             next_seconds: (0..=crate::up_next::COUNTDOWN_MS / 1000).map(|s| msg::player_up_next_seconds_left_in(cx, i64::from(s))).collect(),
             watch_credits: msg::widgets_next_credits_in(cx).to_owned(),
             skip_intro: msg::widgets_skip_intro_in(cx).to_owned(),
+            watch_intro: msg::widgets_watch_intro_in(cx).to_owned(),
             skip_credits: msg::widgets_skip_credits_in(cx).to_owned(),
             from_beginning: msg::widgets_info_from_beginning_in(cx).to_owned(),
             go_to_show: msg::widgets_info_go_show_in(cx).to_owned(),
@@ -208,11 +210,24 @@ pub struct StateKey {
     pub paused: bool,
 }
 
-/// Which Skip pill: the two labels have two widths.
+/// Which localized Skip or Watch face occupies the marker pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipKind {
     Intro,
     Credits,
+    WatchIntro,
+    WatchCredits,
+}
+impl SkipKind {
+    pub const ALL: [Self; 4] = [Self::Intro, Self::Credits, Self::WatchIntro, Self::WatchCredits];
+    pub fn for_prompt(prompt: crate::skip_pill::Prompt) -> Self {
+        match (prompt.kind, prompt.automatic) {
+            (plx_data::metadata::MarkerKind::Intro, false) => Self::Intro,
+            (plx_data::metadata::MarkerKind::Credits, false) => Self::Credits,
+            (plx_data::metadata::MarkerKind::Intro, true) => Self::WatchIntro,
+            (plx_data::metadata::MarkerKind::Credits, true) => Self::WatchCredits,
+        }
+    }
 }
 
 /// A control's widget (`docs/hud-plugins.md`, "Control item").
@@ -315,7 +330,9 @@ pub enum FaceRef {
 
 /// A control's `face` as the package wrote it: absent (the command's classic glyph), one glyph, or one per
 /// state of the command (`playing`/`paused`, `default`/`restart`, `on`/`off`, and a `seek by: setting`'s
-/// `default` plus its ladder keyed by seconds).
+/// `default` plus its ladder keyed by seconds). `previous`'s `restart` state is still parsed, because
+/// published packages carry it and the schema is frozen, but the renderer never selects it any more
+/// (`render::face_state`): Previous is always the previous episode.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Face {
     pub single: Option<FaceRef>,
@@ -388,8 +405,21 @@ pub struct Standin {
     pub row: Rect,
     pub anchor: RowAnchor,
     pub up_next: Option<UpNextRects>,
-    /// The Skip pill per [`SkipKind`] (index `SkipKind as usize`).
-    pub skip: Option<[Rect; 2]>,
+    /// The Skip pill per [`SkipKind`] (index `SkipKind as usize`): the FILLED button, which for the
+    /// two Automatic faces is the Skip the countdown performs.
+    pub skip: Option<[Rect; 4]>,
+    /// The Automatic faces' unfilled Watch button (item 0, left of the filled one), per [`SkipKind`];
+    /// the manual faces have none (an empty rect).
+    pub watch: Option<[Rect; 4]>,
+}
+
+impl Standin {
+    /// What a marker face occupies: its filled pill and, for an Automatic face, the Watch button beside
+    /// it. Two faces with the same occupancy share one compiled layout.
+    pub fn face(&self, kind: SkipKind) -> Option<(Rect, Rect)> {
+        let skip = self.skip?[kind as usize];
+        Some((skip, self.watch.map_or(Rect::default(), |w| w[kind as usize])))
+    }
 }
 
 /// One thing to draw, in draw order. Coordinates are the logical 1920 x 1080 canvas.
@@ -450,8 +480,8 @@ pub enum DrawOp {
     Control(ControlRect),
     /// The Up Next offer (slot UpNext only); its inside is app-drawn.
     UpNext { rects: UpNextRects, credits_rest: Rest, next_rest: Rest, credits_focus: Focus, next_focus: Focus, countdown: crate::up_next::CountdownFace },
-    /// The Skip pill (slot Skip only), at both widths.
-    SkipPill { rects: [Rect; 2] },
+    /// The marker pill (slot Skip only), at each Skip/Watch face width.
+    SkipPill { rects: [Rect; 4], watch: [Rect; 4] },
 }
 
 /// One op of a strip card's template and whether THIS card draws it: the card's `item.*` conditions
@@ -584,9 +614,8 @@ pub struct CompiledState {
     pub spans: Vec<Span>,
     /// The package's caption band ([`Compiled::band`]): the same in every state.
     pub band: HudBand,
-    /// A Skip state only, and only when the credits pill changes anything: the whole state as laid out
-    /// when the pill is the CREDITS one (see [`CompiledState::skip_variant`]).
-    pub skip_alt: Option<Box<CompiledState>>,
+    /// Distinct marker-face layouts beside Intro. Equal pill rects share one compiled layout.
+    pub skip_alt: Vec<(SkipKind, CompiledState)>,
     /// `origins[i]` is the pointer of the node that produced `ops[i]` ([`CompiledState::origin`])
     origins: Vec<String>,
     /// `control_origins[i]` is the pointer of the item that produced `controls[i]`
@@ -621,15 +650,15 @@ impl CompiledState {
         parts
     }
 
-    /// The state as it draws under `skip`: the Skip pill's two labels have two widths, and a start-aligned
-    /// fill in the pill's band (a title) stops short of the one actually shown. `self` is the
-    /// [`SkipKind::Intro`] layout and every non-Skip state's; a Skip state whose two pill rects differ (the
-    /// kind's only way into the layout) carries the credits layout in [`CompiledState::skip_alt`].
+    /// The layout for the face actually shown, including the title's exclusion around its pill.
     pub fn skip_variant(&self, skip: SkipKind) -> &CompiledState {
-        match (skip, &self.skip_alt) {
-            (SkipKind::Credits, Some(alt)) => alt,
-            _ => self,
-        }
+        let face = self.standin.face(skip);
+        self.skip_alt.iter().find(|(kind, _)| self.standin.face(*kind) == face).map_or(self, |(_, state)| state)
+    }
+
+    /// Every geometry-distinct face, once; non-Skip states have only the base layout.
+    pub fn skip_variants(&self) -> impl Iterator<Item = (SkipKind, &CompiledState)> {
+        std::iter::once((SkipKind::Intro, self)).chain(self.skip_alt.iter().map(|(kind, state)| (*kind, state)))
     }
 
     /// **Provenance of a draw op:** the RFC 6901 pointer, into the package, of the node that produced
@@ -730,7 +759,17 @@ impl CompiledState {
                     g.items[up_next::BTN_NEXT as usize] = Some(u.next);
                 }
             }
-            Slot::Skip => g.items[0] = self.standin.skip.map(|s| s[skip as usize]),
+            Slot::Skip => {
+                // an Automatic face is the pair: Watch (item 0) then the filled Skip (item 1)
+                let automatic = matches!(skip, SkipKind::WatchIntro | SkipKind::WatchCredits);
+                let (filled, watch) = (self.standin.skip.map(|s| s[skip as usize]), self.standin.watch.map(|w| w[skip as usize]));
+                if automatic {
+                    g.items[up_next::BTN_CREDITS as usize] = watch;
+                    g.items[up_next::BTN_NEXT as usize] = filled;
+                } else {
+                    g.items[0] = filled;
+                }
+            }
         }
         g
     }
@@ -784,6 +823,7 @@ impl CompiledState {
             }
         }
         out.extend(self.standin.skip.into_iter().flatten().map(|r| at("Skip pill", r)));
+        out.extend(self.standin.watch.into_iter().flatten().filter(|r| r.w > 0.0).map(|r| at("Watch pill", r)));
         if block {
             for (i, op) in self.ops.iter().enumerate() {
                 let (what, rect) = match op {
@@ -808,10 +848,10 @@ impl CompiledState {
         out.into_iter()
     }
 
-    /// Set the package's one caption band on this state (and on the credits layout it carries).
+    /// Set the package's caption band on every distinct marker-face layout.
     fn set_band(&mut self, band: HudBand) {
         self.band = band;
-        if let Some(alt) = self.skip_alt.as_deref_mut() {
+        for (_, alt) in &mut self.skip_alt {
             alt.band = band;
         }
     }
@@ -867,7 +907,12 @@ pub struct Compiled {
     folds: Vec<Fold>,
     findings: Vec<CompileFinding>,
     /// `(id, svg source)`: the package's declared assets, which a [`FaceRef::Asset`] and a [`DrawOp::Icon`] name
-    assets: Vec<(String, String)>,
+    assets: Vec<(String, std::sync::Arc<str>)>,
+    /// does a playbar of the package declare the finish-time lane (`playbar.end_time_width`, HUD format 1.1)?
+    /// Read once, here, by [`Compiled::declares_end_time`]
+    end_time: bool,
+    /// where the live-channel banner stands (`layout.live`, HUD format 1.2): the package's, else classic's
+    live: crate::player_hud::live::LiveLayout,
 }
 
 /// Which dimensions of a compile the package names.
@@ -894,6 +939,8 @@ impl Default for Compiled {
             folds: Vec::new(),
             findings: Vec::new(),
             assets: Vec::new(),
+            end_time: false,
+            live: crate::player_hud::live::LiveLayout::CLASSIC,
         }
     }
 }
@@ -910,7 +957,27 @@ pub struct CompileFinding {
     pub message: String,
 }
 
+/// Does any state's playbar reserve the finish-time lane (`playbar.end_time_width`)?
+fn states_declare_end_time(states: &[CompiledState]) -> bool {
+    states.iter().flat_map(|s| &s.ops).any(|op| matches!(op, DrawOp::Playbar { clock_rects, .. } if clock_rects.end_time.is_some()))
+}
+
 impl Compiled {
+    /// **Does the package declare the finish-time lane?** `playbar.end_time_width` is the capability: the
+    /// field arrived in HUD format 1.1, so a 1.0 package cannot name it (`E0107`), and a 1.1 package that omits
+    /// it asks for the plain remaining clock. The renderer draws the finish time only into a declared lane, so
+    /// this is also what the *Estimated end time* setting and the app's projection ask before they offer or
+    /// compute anything the HUD would not draw.
+    pub fn declares_end_time(&self) -> bool {
+        self.end_time
+    }
+
+    /// **Where the live-channel banner stands** (`layout.live`, HUD format 1.2): what the package declares, else
+    /// classic's placement, so a package written before 1.2 still draws a banner where classic's stands.
+    pub fn live(&self) -> crate::player_hud::live::LiveLayout {
+        self.live
+    }
+
     /// Every state, in `reach`'s order (valuation by valuation, breadth first from the root).
     pub fn states(&self) -> &[CompiledState] {
         &self.states
@@ -960,7 +1027,7 @@ impl Compiled {
     /// keys no number or gap on a strip card's `item.*` term.
     /// The SVG source of the asset `id` the package declares.
     pub fn asset(&self, id: &str) -> Option<&str> {
-        self.assets.iter().find(|(name, _)| name == id).map(|(_, svg)| svg.as_str())
+        self.assets.iter().find(|(name, _)| name == id).map(|(_, svg)| svg.as_ref())
     }
 
     /// The asset `id` as a glyph the shared icon cache can draw, keyed by its source.
@@ -1024,6 +1091,7 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
             message: format!("the replaced row places {wide} controls, but the geometry report holds {MAX_ROW_ITEMS}, so the tail has no stop"),
         });
     }
+    let end_time = states_declare_end_time(&states);
     let mut compiled = Compiled {
         states,
         named: Named { chapters: layout.named_chapters, episode: layout.named_pair, real_episode: layout.named_episode, paused: frame.paused },
@@ -1033,6 +1101,8 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
         folds: layout.folds(),
         findings,
         assets: package.assets.clone(),
+        end_time,
+        live: crate::player_hud::live::LiveLayout::read(package.layout.get("live").and_then(Val::as_object)),
     };
     let band = compiled
         .compact_band_extents()
@@ -1927,7 +1997,9 @@ impl<'e, 'p> Env<'e, 'p> {
                     clock_size,
                     knob: if self.name(o, "knob") == Some("always") { KnobMode::Always } else { KnobMode::Tick },
                     clocks: clock_mode,
-                    clock_rects: clocks::rects(track, clock_size, clock_mode, self.measure),
+                    clock_rects: clocks::rects(
+                        track, clock_size, clock_mode, self.num(o, "end_time_width"), self.measure,
+                    ),
                     mark: if self.name(o, "mark") == Some("busy_only") { MarkMode::BusyOnly } else { MarkMode::AfterElapsed },
                 });
             }
@@ -2161,15 +2233,16 @@ impl<'e, 'p> Env<'e, 'p> {
         out
     }
 
-    /// This state, and for a Skip state the credits layout beside it when the longer or shorter pill
-    /// changes anything (see [`CompiledState::skip_variant`]).
+    /// Compile one layout per distinct marker-face rect, keeping Manual's historic geometry.
     fn compile_state(&self) -> CompiledState {
         let mut state = self.compile_for(SkipKind::Intro);
-        // The kind reaches the layout through ONE input: the pill's own rect, whose left edge a start-aligned
-        // fill stops at (`compile_for`). The state carries both rects, so equal rects mean the two layouts are
-        // the same and the credits one is not worked out.
-        if self.state.slot == Slot::Skip && state.standin.skip.is_some_and(|[intro, credits]| intro != credits) {
-            state.skip_alt = Some(Box::new(self.compile_for(SkipKind::Credits)));
+        if self.state.slot == Slot::Skip {
+            let faces = SkipKind::ALL.map(|kind| state.standin.face(kind));
+            for (index, kind) in SkipKind::ALL.into_iter().enumerate().skip(1) {
+                if faces[index].is_some() && !faces[..index].contains(&faces[index]) {
+                    state.skip_alt.push((kind, self.compile_for(kind)));
+                }
+            }
         }
         state
     }
@@ -2220,7 +2293,11 @@ impl<'e, 'p> Env<'e, 'p> {
                         .fold(f32::MAX, f32::min)
                 }),
                 // the pill actually shown: a start-aligned fill stops at ITS edge, as the hand-written `title_right` did
-                _ => standin.skip.map(|s| s[skip as usize].scaled(CTRL_FOCUS_SCALE).x),
+                _ => standin.skip.map(|s| {
+                    let scaled = |r: Rect| r.scaled(CTRL_FOCUS_SCALE).x;
+                    let watch = standin.watch.map(|w| w[skip as usize]).filter(|r| r.w > 0.0);
+                    watch.map_or(scaled(s[skip as usize]), |w| scaled(w).min(scaled(s[skip as usize])))
+                }),
             };
             self.fill_bands(&bands, &boxes, &Mode { replaces: &replaces, hide: true, standin_left: left, host })
         };
@@ -2241,7 +2318,8 @@ impl<'e, 'p> Env<'e, 'p> {
             }
             Slot::Skip => {
                 if let Some(rects) = standin.skip {
-                    out.push(up.map_or("", |u| u.pointer.as_str()), DrawOp::SkipPill { rects });
+                    let watch = standin.watch.unwrap_or_default();
+                    out.push(up.map_or("", |u| u.pointer.as_str()), DrawOp::SkipPill { rects, watch });
                 }
             }
             Slot::Discs => {}
@@ -2294,7 +2372,7 @@ impl<'e, 'p> Env<'e, 'p> {
             cost,
             spans,
             band: HudBand::CLASSIC,
-            skip_alt: None,
+            skip_alt: Vec::new(),
             origins,
             control_origins: out.control_origins,
             groups: out
@@ -2375,22 +2453,38 @@ impl<'e, 'p> Env<'e, 'p> {
         let still = (up.get("still").and_then(Val::as_bool) == Some(true)).then_some(l.still);
         let caption = (up.get("caption").and_then(Val::as_bool) == Some(true)).then_some(l.caption);
         let up_next = UpNextRects { still, caption, credits: l.credits, next: l.next };
-        let skip = [&self.labels.skip_intro, &self.labels.skip_credits].map(|label| {
-            let w = stand_in_w(self.measure.width_str(label, theme::size::BODY, true), floor.unwrap_or(0.0));
+        let single = |label: &String| {
+            let width = self.measure.width_str(label, theme::size::BODY, true);
+            let w = stand_in_w(width, floor.unwrap_or(0.0));
             let x = match align {
                 "start" => union.x,
                 "center" => union.x + union.w * 0.5 - w * 0.5,
                 _ => union.x + union.w - w,
             };
             Rect::new(x, union.y, w, union.h)
-        });
+        };
+        // An Automatic face is the Up Next pair's arrangement (`up_next::layout_at`, one rule for both timed
+        // prompts): the filled Skip takes the floor width at the right, the unfilled Watch its own label's
+        // beside it. The pair reads `(watch, filled)`.
+        let pair = |filled: &String, watch: &String| {
+            let w_filled = stand_in_w(self.measure.width_str(filled, theme::size::BODY, true), floor.unwrap_or(0.0));
+            let w_watch = Button::pill_w_measured(&cstring(watch), theme::size::BODY, false, None, self.measure);
+            let probe = up_next::layout_at(RowAnchor { right: 0.0, top: union.y, h: union.h }, w_filled, w_watch);
+            let run = probe.next.x + probe.next.w - probe.credits.x;
+            let l = up_next::layout_at(RowAnchor { right: edge(run), top: union.y, h: union.h }, w_filled, w_watch);
+            (l.credits, l.next)
+        };
+        let (watch_intro, skip_intro) = pair(&self.labels.skip_intro, &self.labels.watch_intro);
+        let (watch_credits, skip_credits) = pair(&self.labels.skip_credits, &self.labels.watch_credits);
+        let skip = [single(&self.labels.skip_intro), single(&self.labels.skip_credits), skip_intro, skip_credits];
+        let watch = [Rect::default(), Rect::default(), watch_intro, watch_credits];
         let row = match (floor, align) {
             (Some(f), "start") => Rect::new(union.x, union.y, f, union.h),
             (Some(f), "center") => Rect::new(union.x + union.w * 0.5 - f * 0.5, union.y, f, union.h),
             (Some(f), _) => Rect::new(union.x + union.w - f, union.y, f, union.h),
             (None, _) => union,
         };
-        Standin { row, anchor, up_next: Some(up_next), skip: Some(skip) }
+        Standin { row, anchor, up_next: Some(up_next), skip: Some(skip), watch: Some(watch) }
     }
 
     /// The floor width of a stand-in: when `replaces` names ONE start- or end-aligned segment, that
@@ -2518,7 +2612,12 @@ fn weigh(op: &DrawOp) -> Contributor {
             c.blended_px = plate_rest(*credits_rest, rects.credits) + plate_rest(*next_rest, rects.next)
                 + if extra > 0 { area(rects.next) } else { 0 };
         }
-        DrawOp::SkipPill { rects } => {
+        DrawOp::SkipPill { rects, .. } => {
+            // The Automatic prompt's filled Skip uses the shared fill-sweep face, as Classic's Up Next does.
+            // Price it through that face's existing cost model; the measured class ceilings remain
+            // unchanged. Its Watch button beside it is a plain second Button of the kind Up Next's pair
+            // already draws, and that state (two buttons, a still and a caption) is the one the ceilings bound.
+            c.draw_ops += plx_ui::widgets::ButtonProgress::FillSweep.extra_draw_ops();
             c.glyph_runs = 1;
             c.blended_px = rects.iter().map(|r| area(*r)).max().unwrap_or(0);
         }
@@ -2541,11 +2640,11 @@ mod content_axis_tests {
 
     #[test]
     fn loader_totality_rejects_a_missing_off_diagonal_state() {
-        let text = include_str!("fixtures/reference.plxhud.json").replace(r#"{ "id": "title", "cells": ["#,
+        let text = include_str!("fixtures/reference/hud.json").replace(r#"{ "id": "title", "cells": ["#,
             r#"{ "id": "title", "when": "title.is_episode", "cells": ["#);
-        let package = super::super::parse::parse(text.as_bytes()).package.unwrap();
+        let package = crate::hud_format::fixtures::parse(text.as_bytes()).package.unwrap();
         let mut compiled = compile(&package, &plx_ui::fixture::FixtureMeasure,
-            CompileCtx { labels: AppLabels::in_language(plx_platform::i18n::english()) });
+            CompileCtx { labels: AppLabels::in_language(plx_os::i18n::english()) });
         assert!(crate::player_hud::loaded::answers_every_frame(&compiled));
         compiled.states.retain(|state| !(state.key.open == 0 && state.key.slot == Slot::Discs && state.key.episode && state.key.real_episode == Some(false)));
         assert!(!crate::player_hud::loaded::answers_every_frame(&compiled));

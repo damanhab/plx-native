@@ -1,5 +1,5 @@
 use super::*;
-use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
+use plx_plex::plex::session::{SubtitleBackground, SubtitleEdge, SubtitlePosition, SubtitleSize, SubtitleTone};
 
 const ZW: char = '\u{200B}';
 
@@ -169,6 +169,25 @@ fn subrip_markup() {
         ("1 < 2", "1"),
         ("x<3 y", "x"),
         ("&amp;", "&amp;"),
+    ]);
+}
+
+/// **An explicit white `<font>` is the track's default ink, not an override.** Downloaded SubRip
+/// files very often wrap every cue in `<font color="#ffffff">`; written as `{\c&HFFFFFF&}` it
+/// beats the synthesized style's primary colour, so a viewer's Yellow pick drew those files white
+/// (Settings > Subtitle color did nothing on an SRT track). White is dropped; every other colour,
+/// and a white inside another colour, stays an override.
+#[test]
+fn subrip_explicit_white_is_the_default_ink() {
+    assert_rows(TextDialect::Srt, &[
+        ("<font color=\"#ffffff\">x</font>", "x"),
+        ("<font color=\"#FFFFFF\">x", "x"),
+        ("<font color=white>x", "x"),
+        ("<font color='#fff'>x", "x"),
+        ("<FONT COLOR=\"FFFFFF\" size=3>x</FONT> y", "x y"),
+        ("<i><font color=\"#ffffff\">x</font></i>", "{\\i1}x"),
+        ("<font color=\"#fffffe\">x", "{\\c&HFEFFFF&}x"),
+        ("<font color=red>a <font color=white>b</font> c", "{\\c&H0000FF&}a {\\c&HFFFFFF&}b{\\c} c"),
     ]);
 }
 
@@ -458,7 +477,7 @@ fn header_matches_the_plan() {
 
 #[test]
 fn every_style_name_a_cue_can_name_exists_in_the_header() {
-    for style in [TextStyle::default(), TextStyle { size: SubtitleSize::ExtraLarge, position: SubtitlePosition::High }] {
+    for style in [TextStyle::default(), TextStyle { size: SubtitleSize::ExtraLarge, position: SubtitlePosition::HIGH, ..TextStyle::default() }] {
         let h = header(&style);
         for align in 1..=9 {
             let name = style_name(align);
@@ -478,7 +497,7 @@ fn every_style_name_a_cue_can_name_exists_in_the_header() {
 
 #[test]
 fn header_follows_the_viewers_size_and_position() {
-    let h = header(&TextStyle { size: SubtitleSize::ExtraLarge, position: SubtitlePosition::High });
+    let h = header(&TextStyle { size: SubtitleSize::ExtraLarge, position: SubtitlePosition::HIGH, ..TextStyle::default() });
     let default = style_lines(&h)[0].trim_start_matches("Style: ").split(',').map(str::to_string).collect::<Vec<_>>();
     assert_eq!(default[2], "77.23", "36 * 1.5 * 1.4302");
     assert_eq!((default[19].as_str(), default[20].as_str(), default[21].as_str()), ("390", "390", "417"));
@@ -486,9 +505,75 @@ fn header_follows_the_viewers_size_and_position() {
     assert!(an8.contains(",8,390,390,100,-1"), "the top margin is independent of Position: {an8}");
     let an1 = h.lines().find(|l| l.starts_with("Style: An1,")).unwrap();
     assert!(an1.contains(",1,390,390,417,-1"), "{an1}");
-    let small = header(&TextStyle { size: SubtitleSize::Small, position: SubtitlePosition::Middle });
-    assert!(style_lines(&small)[0].contains(",40.16,"), "{}", style_lines(&small)[0]);
+    let small = header(&TextStyle { size: SubtitleSize::Small, position: SubtitlePosition::MIDDLE, ..TextStyle::default() });
+    assert!(style_lines(&small)[0].contains(",40.04,"), "28 * 1.4302: {}", style_lines(&small)[0]);
     assert!(style_lines(&small)[0].contains(",2,664,664,257,-1"));
+}
+
+/// The viewer's COLOUR pick is the header's primary colour (ASS `&HAABBGGRR`, so yellow
+/// `#ffe61a` is `1AE6FF`), on every alignment's style; the outline and shadow colours that keep a
+/// caption readable over a bright scene are untouched, and white (the default, and every grey,
+/// which only dims at draw time) is byte for byte the header every build before the colour drew.
+#[test]
+fn header_primary_colour_follows_the_colour_pick_and_keeps_the_outline() {
+    let white = header(&TextStyle::default());
+    for tone in [SubtitleTone::Silver, SubtitleTone::Charcoal] {
+        assert_eq!(header(&TextStyle { tone: text_style::header_tone(tone), ..TextStyle::default() }), white, "{tone:?} is a draw-time tint, not a header colour");
+    }
+    let yellow = header(&TextStyle { tone: SubtitleTone::Yellow, ..TextStyle::default() });
+    assert_eq!(style_lines(&yellow).len(), 9);
+    for line in style_lines(&yellow) {
+        assert!(line.contains(",&H001AE6FF,&H001AE6FF,&H26000000,&HFF000000,"), "{line}");
+    }
+    for line in style_lines(&white) {
+        assert!(line.contains(",&H00FFFFFF,&H00FFFFFF,&H26000000,&HFF000000,"), "{line}");
+    }
+    assert_eq!(yellow.replace("&H001AE6FF", "&H00FFFFFF"), white, "the colour is the only difference");
+}
+
+/// **The Edge and Background picks are the styles' border fields** (#657): `BorderStyle`, `Outline`,
+/// `Shadow` and the back colour, on every alignment's style. The default (Outline, no box) is byte for
+/// byte the header every build before the two picks drew; a drop shadow is the outline's black; a box is
+/// `BorderStyle=4` in its own black, padded by Outline + Shadow.
+#[test]
+fn header_border_fields_follow_the_edge_and_background_picks() {
+    let fields = |edge, background| -> Vec<(String, String, String, String, String)> {
+        let h = header(&TextStyle { edge, background, ..TextStyle::default() });
+        style_lines(&h)
+            .iter()
+            .map(|line| {
+                let f: Vec<&str> = line.trim_start_matches("Style: ").split(',').collect();
+                (f[5].into(), f[6].into(), f[15].into(), f[16].into(), f[17].into())
+            })
+            .collect()
+    };
+    let want = |back: &str, border: &str, outline: &str, shadow: &str| {
+        vec![("&H26000000".to_string(), back.to_string(), border.to_string(), outline.to_string(), shadow.to_string()); 9]
+    };
+    use SubtitleBackground as B;
+    use SubtitleEdge as E;
+    assert_eq!(header(&TextStyle { edge: E::Outline, background: B::Off, ..TextStyle::default() }), header(&TextStyle::default()));
+    assert_eq!(fields(E::Outline, B::Off), want("&HFF000000", "1", "2", "0"));
+    assert_eq!(fields(E::None, B::Off), want("&HFF000000", "1", "0", "0"));
+    assert_eq!(fields(E::ThickOutline, B::Off), want("&HFF000000", "1", "4", "0"));
+    assert_eq!(fields(E::DropShadow, B::Off), want("&H26000000", "1", "0", "3"));
+    assert_eq!(fields(E::OutlineShadow, B::Off), want("&H26000000", "1", "2", "3"));
+    assert_eq!(fields(E::Outline, B::Translucent), want("&H66000000", "4", "2", "7"));
+    assert_eq!(fields(E::None, B::Solid), want("&H00000000", "4", "0", "9"));
+    assert_eq!(fields(E::DropShadow, B::Solid), want("&H00000000", "4", "0", "9"), "under a box the shadow is the padding");
+    assert_eq!(fields(E::ThickOutline, B::Solid), want("&H00000000", "4", "4", "5"));
+}
+
+/// A box at the lowest Position stands on its padding rather than reach past the bottom edge.
+#[test]
+fn a_boxed_caption_at_the_lowest_position_keeps_its_box_on_screen() {
+    let lowest = SubtitlePosition::LADDER[0];
+    let margin_v = |background| {
+        let h = header(&TextStyle { size: SubtitleSize::ExtraLarge, position: lowest, background, ..TextStyle::default() });
+        let line = style_lines(&h)[0].to_string();
+        line.trim_start_matches("Style: ").split(',').nth(21).unwrap().to_string()
+    };
+    assert_eq!((margin_v(SubtitleBackground::Off), margin_v(SubtitleBackground::Solid)), ("7".to_string(), "14".to_string()));
 }
 
 #[test]
@@ -709,7 +794,7 @@ fn assemble_is_header_then_events_and_follows_the_picks() {
     let medium = script.assemble(&TextStyle::default());
     assert!(medium.starts_with(&header(&TextStyle::default())));
     assert!(medium.ends_with("Hi\n"));
-    let large = script.assemble(&TextStyle { size: SubtitleSize::Large, position: SubtitlePosition::High });
+    let large = script.assemble(&TextStyle { size: SubtitleSize::Large, position: SubtitlePosition::HIGH, ..TextStyle::default() });
     assert_ne!(medium, large);
     assert!(large.ends_with(&script.events), "restyling re-uses the converted events");
 }

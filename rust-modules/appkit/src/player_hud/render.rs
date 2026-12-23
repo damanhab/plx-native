@@ -10,7 +10,7 @@
 //! as well: [`HudMotion::presented`]), then its [`Span`]s in draw
 //! order, through [`draw_state`], which walks any state, an open section's included. A `Fades` span draws on
 //! the scrub's chrome alpha and is skipped when that alpha is spent; a `Steady` one draws at full alpha.
-//! In a Skip state it walks [`CompiledState::skip_variant`], because the two labels have two widths. A MODAL
+//! In a Skip state it walks [`CompiledState::skip_variant`], to select the displayed Skip or Watch face. A MODAL
 //! section's page owns the middle: `transport` is false AND the state is the section's, and it draws whole. A
 //! compact state with the middle withheld (`!transport`, `open == 0`) draws only the scrim and the section tabs
 //! when nothing moves, which only a test constructs now; while the page or a section spring moves
@@ -100,6 +100,7 @@ use crate::up_next::{self, Countdown, Decor, Layout};
 pub struct Frame<'a> {
     /// The entry the screen draws under: the key the chapters strip's Shelf reads focus from.
     pub entry: plx_machine::machine::EntryId,
+    pub press: plx_machine::machine::PressRead<u32>,
     pub ps: &'a plx_media::route::PlaybackSession,
     pub model: &'a HudModel,
     pub up: &'a Countdown,
@@ -116,6 +117,7 @@ pub struct Frame<'a> {
     pub transport: bool,
     pub measure: &'a dyn plx_machine::machine::Measure,
     pub meta: plx_data::metadata::MetadataView<'a>,
+    pub room_line: Option<&'a str>,
 }
 
 /// The compiled state this frame draws, or `None` when the package has no state for it
@@ -404,14 +406,26 @@ fn lift<'c>(compiled: &Compiled, state: &'c CompiledState, base: u8, f: &Frame<'
 /// the logical state (the
 /// open bits' own; for an inline package the presented sections' block), each band moved by the table; and each
 /// leaving section of a modal package, as one layer, with the transport bands that only that state holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawReceipt {
+    pub state_exists: bool,
+    /// An actual SkipPill or both Up Next controls were painted legibly inside their clips.
+    pub offer_drawn: bool,
+}
 pub fn draw<H: Host>(compiled: &Compiled, f: &Frame<'_>, df: &DrawFrame<'_, '_, H>, row: &mut HudMotion, p: Painter) -> bool
+where H::Elem: IndexElem {
+    draw_with_receipt(compiled, f, df, row, p).state_exists
+}
+
+pub fn draw_with_receipt<H: Host>(compiled: &Compiled, f: &Frame<'_>, df: &DrawFrame<'_, '_, H>, row: &mut HudMotion, p: Painter) -> DrawReceipt
 where
     H::Elem: IndexElem,
 {
+    let mut receipt = DrawReceipt { state_exists: true, offer_drawn: false };
     // A FAILURE owns the frame: the read-out is `draw_readout`'s, drawn by the caller AFTER this.
     if readout_owns_frame(f.busy) {
         row.reset_title();
-        return true;
+        return receipt;
     }
     // A MODAL package draws the logical state (the transport comes back the moment a section is put away, as it did
     // under the panels, faded in by the page) and lays a section still fading out over it; an INLINE one draws the
@@ -419,7 +433,7 @@ where
     let presented = row.presented();
     let inline = !compiled.sections_modal();
     let base = if inline { f.open | presented } else { f.open };
-    let Some(state) = state_for(compiled, base, f) else { return false };
+    let Some(state) = state_for(compiled, base, f) else { return DrawReceipt::default() };
     let layers = Layers::of(compiled, state, base, f, inline, row);
     let compact = state_for(compiled, 0, f);
     if inline {
@@ -427,7 +441,7 @@ where
         for source in inline_sources(compiled, base, f).into_iter().filter(|source| source.key.open != base) {
             let fading = owed(source, &layers, |id| held.contains(&id));
             if !fading.is_empty() {
-                walk(compiled, source, f, df, row, p, &layers, Pick::Bands(&fading));
+                receipt.offer_drawn |= walk(compiled, source, f, df, row, p, &layers, Pick::Bands(&fading));
                 held.extend(fading);
             }
         }
@@ -435,11 +449,11 @@ where
         if let Some(compact) = compact {
             let fading = owed(compact, &layers, |id| y_in(state, id).is_some());
             if !fading.is_empty() {
-                walk(compiled, compact, f, df, row, p, &layers, Pick::Bands(&fading));
+                receipt.offer_drawn |= walk(compiled, compact, f, df, row, p, &layers, Pick::Bands(&fading));
             }
         }
     }
-    walk(compiled, state, f, df, row, p, &layers, Pick::All);
+    receipt.offer_drawn |= walk(compiled, state, f, df, row, p, &layers, Pick::All);
     if !inline {
         let mut walked: Vec<&str> = Vec::new();
         for section in [Section::Chapters, Section::Info] {
@@ -451,12 +465,12 @@ where
                 let only_here = owed(leaving, &layers, |id| {
                     y_in(state, id).is_some() || compact.is_some_and(|c| y_in(c, id).is_some()) || walked.contains(&id)
                 });
-                walk(compiled, leaving, f, df, row, p, &layers, Pick::Leaving(bit, &only_here));
+                receipt.offer_drawn |= walk(compiled, leaving, f, df, row, p, &layers, Pick::Leaving(bit, &only_here));
                 walked.extend(only_here);
             }
         }
     }
-    true
+    receipt
 }
 
 /// The ids of the transport bands of `from` that are drawn from it this frame: not held by a state that is walked
@@ -517,10 +531,11 @@ fn walk<H: Host>(
     p: Painter,
     layers: &Layers<'_>,
     pick: Pick<'_>,
-) where
+) -> bool where
     H::Elem: IndexElem,
 {
     let e = hud_env();
+    let mut offer_drawn = false;
     // a panel owning the middle hides the compact state's transport, unless that transport is fading out under it; a
     // section state IS the panel
     let hides_transport = state.key.open == 0 && !f.transport && !layers.moving;
@@ -585,7 +600,7 @@ fn walk<H: Host>(
                 },
                 DrawOp::Control(c) => draw_control(compiled, f, row, &e, q, state, c),
                 DrawOp::UpNext { rects, credits_rest, next_rest, credits_focus, next_focus, countdown } => {
-                    if let ControlSlot::UpNext(_) = f.slot {
+                    if f.slot.is_up_next_pair() {
                         let layout = Layout {
                             still: rects.still.unwrap_or_default(),
                             caption: rects.caption.unwrap_or_default(),
@@ -599,16 +614,26 @@ fn walk<H: Host>(
                             credits: up_next::ButtonLook { rest: rest(*credits_rest), focus: focus(*credits_focus) },
                             next: up_next::ButtonLook { rest: rest(*next_rest), focus: focus(*next_focus) }, countdown: *countdown,
                         };
-                        up_next::draw_over(f.ps, &layout, decor, look, row, f.up, q, f.focus == GROUP_ROW, f.btn, f.now, f.measure);
+                        let timer = if matches!(f.slot, ControlSlot::AutomaticUpNext(_)) {
+                            up_next::CountdownView::automatic(f.model.skip_progress)
+                        } else { f.up.view(f.now) };
+                        offer_drawn |= up_next::draw_over(f.ps, &layout, decor, look, row, timer, q, f.focus == GROUP_ROW, f.btn, f.measure, f.press);
                     }
                 }
-                DrawOp::SkipPill { rects } => {
+                DrawOp::SkipPill { rects, watch } => {
                     if let ControlSlot::Skip(pr) = f.slot {
-                        let shown = rects[usize::from(pr.kind == plx_data::metadata::MarkerKind::Credits)];
-                        skip_pill::draw_at(row, q, pr, shown, f.focus == GROUP_ROW);
+                        let face = crate::hud_format::compile::SkipKind::for_prompt(pr) as usize;
+                        let (shown, beside) = (rects[face], pr.automatic.then_some(watch[face]));
+                        skip_pill::draw_at(row, q, pr, shown, beside, f.focus == GROUP_ROW, f.btn, f.model.skip_progress, f.press);
+                        // a presented offer is every one of its buttons legibly inside the clip, as Up Next's
+                        offer_drawn |= q.opacity() >= 0.5 && std::iter::once(shown).chain(beside).all(|r| {
+                            let (rect, _, clip) = q.to_screen(r);
+                            let hit = rect.intersect(clip);
+                            hit.w > 0.0 && hit.h > 0.0
+                        });
                     }
                 }
-                DrawOp::Playbar { track, fill, track_ink, clock_size, knob, clocks, mark, .. } => {
+                DrawOp::Playbar { track, fill, track_ink, clock_size, knob, clocks, mark, clock_rects, .. } => {
                     let mut live = Playbar::live(f.model, f.busy, f.focus, row.since_play_ms(f.now), f.now);
                     live.clock_grow = row.preview.motion.clock_grow(f.now);
                     // a cancelled scrub's knob returns to the playhead rather than jumping to it
@@ -622,6 +647,7 @@ fn walk<H: Host>(
                         knob: *knob,
                         clocks: *clocks,
                         mark: *mark,
+                        end_time_lane: clock_rects.end_time,
                     };
                     draw_playbar_look(q, live, look, f.measure);
                     bar = Some((live, *track));
@@ -657,6 +683,7 @@ fn walk<H: Host>(
             }
         }
     }
+    offer_drawn
 }
 
 /// A section tab: the one control that draws while a panel owns the middle.
@@ -719,6 +746,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
         } else {
             (words(plx_media::route::ctxline_cptr(f.ps)), words(plx_media::route::title_cptr(f.ps)))
         };
+        let context = f.room_line.map_or(context, str::to_owned);
         if let Some(line) = kicker { line.draw(q, &context, f.measure); }
         if let Some(line) = main { line.draw(q, &title, f.measure); }
         row.reset_title();
@@ -740,7 +768,12 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
     };
     let right = main.rect.x + main.rect.w;
     let paused = f.model.paused;
-    if let Some(n) = f.meta.now_playing().filter(|n| n.is_real_episode) {
+    let room_line = f.room_line.and_then(|line| CString::new(line).ok());
+    if let Some(line) = room_line {
+        let episode = f.meta.now_playing().filter(|n| n.is_real_episode).and_then(|n| CString::new(n.title.clone()).ok());
+        let title = episode.as_ref().map_or(plx_media::route::title_cptr(f.ps), |title| title.as_ptr());
+        draw_player_title_at(q, look, Kicker::Context(line.as_ptr()), title, right, f.measure, paused, &row.title_clock);
+    } else if let Some(n) = f.meta.now_playing().filter(|n| n.is_real_episode) {
         let kicker = CString::new(plx_ui::fmt::episode_kicker(n.season, n.index, &n.ep_title)).unwrap_or_default();
         // an interior-NUL title drew nothing before the title was factored out: it still does
         if let Ok(title) = CString::new(n.title.clone()) {
@@ -772,7 +805,6 @@ fn face_state(act: HudCommand, m: &HudModel) -> &'static str {
     match act {
         HudCommand::TogglePlay if m.paused => "paused",
         HudCommand::TogglePlay => "playing",
-        HudCommand::Previous if m.controls.restart => "restart",
         HudCommand::ToggleStats if m.stats => "on",
         HudCommand::ToggleStats => "off",
         _ => "default",
@@ -783,7 +815,6 @@ fn face_state(act: HudCommand, m: &HudModel) -> &'static str {
 /// `Controls::icon`'s, so the replaced row and the old one cannot disagree.
 fn classic_glyph(act: Option<HudCommand>, m: &HudModel) -> Icon {
     match act {
-        Some(HudCommand::Previous) if m.controls.restart => Icon::Restart,
         Some(HudCommand::Previous) => Icon::Previous,
         Some(HudCommand::Next) => Icon::Next,
         Some(HudCommand::OpenTracks(TrackTab::Audio)) => Icon::Audio,
@@ -838,10 +869,10 @@ fn draw_labelled(compiled: &Compiled, f: &Frame<'_>, row: &HudMotion, e: &plx_ui
         let Some(i) = c.section.as_deref().and_then(tab_of_section) else { return };
         (f.focus == super::geometry::GROUP_TABS && f.tab == i, 1.0)
     } else if let Some(i) = row_index.and_then(|i| i32::try_from(i).ok()) {
-        (f.focus == GROUP_ROW && f.btn == i, row.scale(i))
+        (f.focus == GROUP_ROW && f.btn == i, row.scale(i, f.press))
     } else {
         let Some(i) = super::geometry::section_buttons(state).position(|k| k.id == c.id) else { return };
-        ((f.focus == GROUP_SECTION && usize::try_from(f.btn).is_ok_and(|b| b == i)) || row.held_button() == Some(i), row.section_scale(i))
+        ((f.focus == GROUP_SECTION && usize::try_from(f.btn).is_ok_and(|b| b == i)) || row.held_button() == Some(i), row.section_scale(i, f.press))
     };
     let model = match f.slot { ControlSlot::Discs(controls) => HudModel { controls, ..*f.model }, _ => *f.model };
     let button = plx_ui::widgets::Button::new(label.as_ptr(), theme::size::BODY, c.rect)
@@ -891,10 +922,10 @@ fn draw_control(
             let (i, focused, scale) = if c.is_action {
                 let Some(i) = super::geometry::section_buttons(state).position(|k| k.id == c.id) else { return };
                 let Ok(index) = i32::try_from(i) else { return };
-                (index, (f.focus == GROUP_SECTION && f.btn == index) || row.held_button() == Some(i), row.section_scale(i))
+                (index, (f.focus == GROUP_SECTION && f.btn == index) || row.held_button() == Some(i), row.section_scale(i, f.press))
             } else {
                 let Some(i) = row_index.and_then(|i| i32::try_from(i).ok()) else { return };
-                (i, f.focus == GROUP_ROW && f.btn == i, row.scale(i))
+                (i, f.focus == GROUP_ROW && f.btn == i, row.scale(i, f.press))
             };
             let model = HudModel { controls, ..*f.model };
             let button = TransportButton::new(i, c.rect)
@@ -944,7 +975,7 @@ fn draw_control(
                 return;
             };
             let focused = (f.focus == GROUP_SECTION && usize::try_from(f.btn).is_ok_and(|b| b == i)) || row.held_button() == Some(i);
-            sections::button(f, q, e, c, focused, row.section_scale(i));
+            sections::button(f, q, e, c, focused, row.section_scale(i, f.press));
         }
     }
 }
@@ -956,7 +987,7 @@ mod tests {
     use crate::player_hud::state::Controls;
     use crate::skip_pill::prompt_for;
     use plx_data::metadata::{Marker, MarkerKind};
-    use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+    use plx_os::i18n::{language_on_this_thread_for_test, Preference, SHIPPED};
     use plx_ui::draw_census::{capture, capture_icons, capture_inks, capture_runs, Run};
     use plx_ui::fixture::FixtureMeasure;
     use plx_ui::icons::Icon;
@@ -984,6 +1015,7 @@ mod tests {
             focus,
             press: PressRead::default(),
             owner: InputOwner::Entry(EntryId(0)),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
         };
         f(&DrawFrame::new(&cx, Painter::root()))
     }
@@ -993,8 +1025,7 @@ mod tests {
     }
 
     const FM: FixtureMeasure = FixtureMeasure;
-    const PAIR: Controls = Controls { previous: true, next: true, restart: false };
-    const RESTART: Controls = Controls { previous: true, next: false, restart: true };
+    const PAIR: Controls = Controls { previous: true, next: true };
 
     /// Every primitive a frame hands the painter: the command census, the text runs, the glyphs and the
     /// fills with their effective alpha, in draw order.
@@ -1043,7 +1074,7 @@ mod tests {
         let model = HudModel { paused: c.paused, duration_ns: 600_000_000_000, playpos_ns: 90_000_000_000, ..HudModel::default() };
         let up = Countdown::default();
         let mut row = HudMotion::new();
-        let frame = Frame {
+        let frame = Frame { press: Default::default(),
             entry: EntryId(0), ps: &ps,
             model: &model,
             up: &up,
@@ -1056,7 +1087,7 @@ mod tests {
             now: 1_000,
             transport: c.transport,
             measure: &FM,
-            meta: store.view(),
+            meta: store.view(), room_line: None,
         };
         let mut drew = false;
         let new = census(|| drew = with_df(|df| draw(compiled, &frame, df, &mut row, Painter::root())));
@@ -1067,7 +1098,6 @@ mod tests {
         let slots = [
             ("movie", ControlSlot::Discs(Controls::NONE)),
             ("pair", ControlSlot::Discs(PAIR)),
-            ("restart", ControlSlot::Discs(RESTART)),
             ("skip-intro", ControlSlot::Skip(prompt_for(marker(MarkerKind::Intro, false)))),
             ("skip-credits", ControlSlot::Skip(prompt_for(marker(MarkerKind::Credits, false)))),
             ("up-next", ControlSlot::UpNext(marker(MarkerKind::Credits, true))),
@@ -1098,6 +1128,18 @@ mod tests {
     /// `FixtureMeasure` only, so the values do not depend on a font.
     const FROZEN_CENSUS: &str = include_str!("census-classic.golden.tsv");
 
+    fn frozen_census_languages() -> Vec<Preference> {
+        SHIPPED
+            .iter()
+            .copied()
+            .filter(|language| {
+                FROZEN_CENSUS
+                    .lines()
+                    .any(|line| line.split('\t').next() == Some(language.tag()))
+            })
+            .collect()
+    }
+
     /// FNV-1a, 64 bit: a hash whose algorithm is fixed here (`DefaultHasher`'s is not).
     fn fnv1a(text: &str) -> u64 {
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
@@ -1121,14 +1163,15 @@ mod tests {
     /// **Classic through the renderer is the frozen census of the hand-written draw**: every primitive,
     /// glyph, text run and fill the renderer hands the painter hashes to the line `census-classic.golden.tsv`
     /// froze from the hand-written `classic::draw_hud` (93fc5091d), for every slot, focus, pause and panel
-    /// state, in every shipped language. The state the host cannot reach is the title text and Up Next's
+    /// state, in the eleven historical languages. Newer languages have a live-render test below; the state the host cannot reach is the title text and Up Next's
     /// card (they need a playing item): the simulator's frame dump covers them.
     #[test]
     fn classic_through_the_renderer_draws_what_the_hand_written_hud_draws() {
+        let frozen_languages = frozen_census_languages();
         let mut compared = 0;
-        for language in SHIPPED {
+        for language in frozen_languages.iter().copied() {
             let _language = language_on_this_thread_for_test(language);
-            let cx = plx_platform::i18n::current();
+            let cx = plx_os::i18n::current();
             let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
             for (index, c) in cases().into_iter().enumerate() {
                 let (new, drew) = drawn(&hud.compiled, c);
@@ -1138,20 +1181,39 @@ mod tests {
                 compared += 1;
             }
         }
-        assert_eq!(compared, SHIPPED.len() * cases().len(), "a count, so a loop that compares less cannot pass");
+        assert_eq!(compared, frozen_languages.len() * cases().len(), "a count, so a loop that compares less cannot pass");
         assert_eq!(FROZEN_CENSUS.lines().count(), compared, "the frozen file holds one line per case");
+    }
+
+    /// Catalan, Croatian, Albanian and Simplified Chinese are newer than the frozen hand-written census. Check every such language's
+    /// live renderer output for every reachable frame without fabricating historical hashes.
+    #[test]
+    fn languages_newer_than_the_census_render_every_case() {
+        let frozen = frozen_census_languages();
+        let newer: Vec<Preference> = SHIPPED.iter().copied().filter(|language| !frozen.contains(language)).collect();
+        assert!(newer.contains(&Preference::Ca) && newer.contains(&Preference::Hr) && newer.contains(&Preference::Sq) && newer.contains(&Preference::Zh), "{newer:?}");
+        for language in newer {
+            let _language = language_on_this_thread_for_test(language);
+            let cx = plx_os::i18n::current();
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
+            for c in cases() {
+                let (drawn_census, drew) = drawn(&hud.compiled, c);
+                assert!(drew, "{} {c:?}: classic has a state for every frame", language.tag());
+                assert!(!drawn_census.0.is_empty(), "{} {c:?}: classic draws something", language.tag());
+            }
+        }
     }
 
     /// A failure owns the frame: nothing of the transport draws, and the title's marquee resets.
     #[test]
     fn a_failure_read_out_owns_the_frame_in_the_renderer_too() {
-        let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+        let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
         let ps = plx_media::route::PlaybackSession::IDLE;
         let store = plx_data::stores::metadata::MetadataStore::default();
         let model = HudModel::default();
         let up = Countdown::default();
         let mut row = HudMotion::new();
-        let frame = Frame {
+        let frame = Frame { press: Default::default(),
             entry: EntryId(0), ps: &ps,
             model: &model,
             up: &up,
@@ -1164,7 +1226,7 @@ mod tests {
             now: 0,
             transport: true,
             measure: &FM,
-            meta: store.view(),
+            meta: store.view(), room_line: None,
         };
         let drawn = census(|| assert!(with_df(|df| draw(&hud.compiled, &frame, df, &mut row, Painter::root()))));
         assert!(drawn.0.is_empty(), "{:?}", drawn.0);
@@ -1249,10 +1311,10 @@ mod tests {
 
         fn scene(items: Vec<Chapter>, sel: u32, appear: f32, closing: bool) -> Side {
             let _serial = plx_base::testlock::serial();
-            let _en = language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+            let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
             let mut store = plx_data::stores::metadata::MetadataStore::default();
             plx_data::metadata::set_playing_chapters_for_test(store.state_mut(), items);
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
             let state = hud.compiled.lookup(OPEN_CHAPTERS, Slot::Discs, true, true, false).expect("classic has a chapters state");
             let geo = state.ops.iter().find_map(Geometry::of).expect("the chapters state has a strip");
             let ps = plx_media::route::PlaybackSession::IDLE;
@@ -1260,9 +1322,9 @@ mod tests {
             let up = Countdown::default();
             let mut row = HudMotion::new();
             row.set_section_appear_for_test(Section::Chapters, appear);
-            let frame = Frame {
+            let frame = Frame { press: Default::default(),
                 entry: ENTRY, ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                focus: GROUP_SCRUB, btn: 0, tab: 0, open: if closing { 0 } else { OPEN_CHAPTERS }, now: 1_000, transport: false, measure: &FM, meta: store.view(),
+                focus: GROUP_SCRUB, btn: 0, tab: 0, open: if closing { 0 } else { OPEN_CHAPTERS }, now: 1_000, transport: false, measure: &FM, meta: store.view(), room_line: None,
             };
             let key = FocusKey { entry: ENTRY, elem: crate::player_hud::state::ELEM_CHAPTER_BASE + sel };
             let focus = FocusRead { current: Some(key), ..FocusRead::default() };
@@ -1465,20 +1527,20 @@ mod tests {
 
         fn scene(detail: Detail, appear: f32, closing: bool) -> Census {
             let _serial = plx_base::testlock::serial();
-            let _en = language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+            let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
             let mut store = plx_data::stores::metadata::MetadataStore::default();
             plx_data::metadata::set_current_for_test(store.state_mut(), Some(detail));
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
             assert!(hud.compiled.lookup(OPEN_INFO, Slot::Discs, true, true, false).is_some(), "classic has an info state");
             let ps = plx_media::route::PlaybackSession::IDLE;
             let model = HudModel::default();
             let up = Countdown::default();
             let mut row = HudMotion::new();
             row.set_section_appear_for_test(Section::Info, appear);
-            let frame = Frame {
+            let frame = Frame { press: Default::default(),
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
                 focus: GROUP_SCRUB, btn: 0, tab: 0, open: if closing { 0 } else { OPEN_INFO },
-                now: 1_000, transport: false, measure: &FM, meta: store.view(),
+                now: 1_000, transport: false, measure: &FM, meta: store.view(), room_line: None,
             };
             if closing {
                 for _ in 0..30 {
@@ -1616,8 +1678,8 @@ mod tests {
         #[test]
         fn the_synopsis_column_ends_where_the_cards_text_column_ends() {
             let _serial = plx_base::testlock::serial();
-            let _en = language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+            let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
             let state = hud.compiled.lookup(OPEN_INFO, Slot::Discs, true, true, false).expect("classic has an info state");
             let text = |bind: &str| {
                 state
@@ -1705,7 +1767,7 @@ mod tests {
         /// what is compared; the full block fills the rect exactly.
         #[test]
         fn a_group_stays_inside_its_worst_case_rect() {
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
             let state = hud.compiled.lookup(OPEN_INFO, Slot::Discs, true, true, false).expect("an info state");
             assert_eq!(state.groups.len(), 1, "classic's info text block is one group");
             let rect = state.groups[0].rect;
@@ -1732,8 +1794,8 @@ mod tests {
         /// title and summary at the compiler's rects, its summary last and top-anchored, so there is nothing to collapse.
         #[test]
         fn a_package_vstack_with_the_title_pair_stays_static() {
-            let text = include_str!("../hud_format/fixtures/reference.plxhud.json");
-            let compiled = crate::player_hud::loaded::load(text.as_bytes(), "0.0.0-test", plx_platform::i18n::english(), &FM)
+            let text = include_str!("../hud_format/fixtures/reference/hud.json");
+            let compiled = crate::player_hud::loaded::load(&crate::hud_format::fixtures::with_hud_resources("reference", &text), "0.0.0-test", plx_os::i18n::english(), &FM)
                 .expect("the reference loads")
                 .compiled;
             let state = compiled.lookup(OPEN_INFO, Slot::Discs, true, true, false).expect("the reference has an info state");
@@ -1742,7 +1804,7 @@ mod tests {
 
         #[test]
         fn an_open_chapters_state_has_no_info_arms_and_the_gate_only_hides_the_compact_state() {
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
             assert!(hud.compiled.lookup(OPEN_CHAPTERS, Slot::Discs, true, true, false).is_some());
         }
     }
@@ -1757,17 +1819,17 @@ mod tests {
 
         fn info_frame_census(transport: bool, tab: i32, focus: GroupId, btn: i32, row: &mut HudMotion) -> Census {
             let _serial = plx_base::testlock::serial();
-            let _en = language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+            let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
             let mut store = plx_data::stores::metadata::MetadataStore::default();
             plx_data::metadata::set_current_for_test(store.state_mut(), Some(plx_data::metadata::Detail { title: "T".into(), ..Default::default() }));
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &FM);
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
             let state = hud.compiled.lookup(OPEN_INFO, Slot::Discs, true, true, false).expect("an info state");
             let ps = plx_media::route::PlaybackSession::IDLE;
             let model = HudModel::default();
             let up = Countdown::default();
-            let frame = Frame {
+            let frame = Frame { press: Default::default(),
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                focus, btn, tab, open: 0, now: 1_000, transport, measure: &FM, meta: store.view(),
+                focus, btn, tab, open: 0, now: 1_000, transport, measure: &FM, meta: store.view(), room_line: None,
             };
             census(|| with_df(|df| draw_state(&hud.compiled, state, &frame, df, row, Painter::root())))
         }
@@ -1787,8 +1849,8 @@ mod tests {
         /// this is also the disc's `solid` face (`draw_control` reads the same answer).
         #[test]
         fn a_toggle_section_control_reads_selected_while_its_section_is_open() {
-            let text = include_str!("../hud_format/fixtures/reference.plxhud.json");
-            let compiled = crate::player_hud::loaded::load(text.as_bytes(), "0.0.0-test", plx_platform::i18n::english(), &FM)
+            let text = include_str!("../hud_format/fixtures/reference/hud.json");
+            let compiled = crate::player_hud::loaded::load(&crate::hud_format::fixtures::with_hud_resources("reference", &text), "0.0.0-test", plx_os::i18n::english(), &FM)
                 .expect("the reference loads")
                 .compiled;
             let open = |bits: u8| {
@@ -1806,15 +1868,15 @@ mod tests {
             let slot = ControlSlot::Discs(Controls::NONE);
             let mut row = HudMotion::new();
             for _ in 0..20 {
-                row.step(slot, GROUP_SECTION, 1, 0.05, 1_000);
+                row.step(slot, GROUP_SECTION, 1, 0.05, 1_000, Some(true), false);
             }
-            assert!(row.section_scale(1) > 1.0, "the focused section button pops: {}", row.section_scale(1));
-            assert_eq!(row.section_scale(0), 1.0, "its sibling does not");
-            assert_eq!(row.scale(1), 1.0, "and the control row's own springs are not the section's");
+            assert!(row.section_scale(1, Default::default()) > 1.0, "the focused section button pops: {}", row.section_scale(1, Default::default()));
+            assert_eq!(row.section_scale(0, Default::default()), 1.0, "its sibling does not");
+            assert_eq!(row.scale(1, Default::default()), 1.0, "and the control row's own springs are not the section's");
             for _ in 0..40 {
-                row.step(slot, GROUP_ROW, 1, 0.05, 1_000);
+                row.step(slot, GROUP_ROW, 1, 0.05, 1_000, Some(true), false);
             }
-            assert_eq!(row.section_scale(1), 1.0, "focus moved off the section group: it settles");
+            assert_eq!(row.section_scale(1, Default::default()), 1.0, "focus moved off the section group: it settles");
         }
 
         /// The drawn button wears the pop: the focused button's census differs from its resting one.
@@ -1825,7 +1887,7 @@ mod tests {
             let mut rest = HudMotion::new();
             let mut popped = HudMotion::new();
             for _ in 0..20 {
-                popped.step(slot, GROUP_SECTION, 0, 0.05, 1_000);
+                popped.step(slot, GROUP_SECTION, 0, 0.05, 1_000, Some(true), false);
             }
             let at_rest = info_frame_census(false, 0, GROUP_SECTION, 0, &mut rest);
             let lifted = info_frame_census(false, 0, GROUP_SECTION, 0, &mut popped);
@@ -1841,8 +1903,8 @@ mod tests {
         use crate::hud_format::compile::{ClockMode, KnobMode};
 
         fn reference() -> std::sync::Arc<Compiled> {
-            let text = include_str!("../hud_format/fixtures/reference.plxhud.json");
-            crate::player_hud::loaded::load(text.as_bytes(), "0.0.0-test", plx_platform::i18n::english(), &FM)
+            let text = include_str!("../hud_format/fixtures/reference/hud.json");
+            crate::player_hud::loaded::load(&crate::hud_format::fixtures::with_hud_resources("reference", &text), "0.0.0-test", plx_os::i18n::english(), &FM)
                 .expect("the reference loads")
                 .compiled
         }
@@ -1856,9 +1918,9 @@ mod tests {
             let store = plx_data::stores::metadata::MetadataStore::default();
             let up = Countdown::default();
             let mut row = HudMotion::new();
-            let frame = Frame {
+            let frame = Frame { press: Default::default(),
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot, busy: Busy::None, focus, btn,
-                tab: 0, open: 0, now: 1_000, transport: true, measure: &FM, meta: store.view(),
+                tab: 0, open: 0, now: 1_000, transport: true, measure: &FM, meta: store.view(), room_line: None,
             };
             census(|| assert!(with_df(|df| draw(compiled, &frame, df, &mut row, Painter::root())), "the reference has a compact state"))
         }
@@ -1893,8 +1955,8 @@ mod tests {
             let pair = frame_census_with(&compiled, ControlSlot::Discs(PAIR), GROUP_SCRUB, 0, model());
             let icons: Vec<Icon> = pair.2.iter().map(|(i, _)| *i).collect();
             assert!(icons.contains(&Icon::Previous) && icons.contains(&Icon::Next), "an episode pair: {icons:?}");
-            let restart = frame_census_with(&compiled, ControlSlot::Discs(RESTART), GROUP_SCRUB, 0, model());
-            assert!(restart.2.iter().any(|(i, _)| *i == Icon::Restart), "Previous's `restart` face");
+            // Previous never takes its package's `restart` face: that state is no longer selected
+            assert!(!pair.2.iter().any(|(i, _)| *i == Icon::Restart), "a Previous disc is not a restart: {icons:?}");
         }
 
         #[test]
@@ -1960,9 +2022,9 @@ mod tests {
                 if let Some(a) = appear {
                     row.set_section_appear_for_test(Section::Info, a);
                 }
-                let frame = Frame {
+                let frame = Frame { press: Default::default(),
                     entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                    focus: GROUP_SCRUB, btn: 0, tab: 0, open, now: 1_000, transport: true, measure: &FM, meta: store.view(),
+                    focus: GROUP_SCRUB, btn: 0, tab: 0, open, now: 1_000, transport: true, measure: &FM, meta: store.view(), room_line: None,
                 };
                 census(|| assert!(with_df(|df| draw(&compiled, &frame, df, &mut row, Painter::root()))))
             };

@@ -36,39 +36,40 @@
 //! frozen top-level keys: no pick in this module ever writes one.
 use super::plan::{supported_quality, Quality, QUALITY_LADDER};
 use plx_plex::plex::session::{
-    DolbyVisionMode, DolbyVisionModePref, InstantDpadSeeking, InstantDpadSeekingPref, effective, own_prefs, persist_profile_pref, AudioEnhancementsPref, DeckPress, DeckPressPref, DirectPlayMode,
+    DetailAutoplay, DetailAutoplayPref, MarkerSkipMode, IntroSkipPref, CreditsSkipPref, DolbyVisionMode, DolbyVisionModePref, InstantDpadSeeking, InstantDpadSeekingPref, ReceiverAudio, ReceiverAudioPref, RemoteControl, RemoteControlPref, UriEngine, UriEnginePref, effective, own_prefs, persist_profile_pref, AudioEnhancementsPref, DeckPress, DeckPressPref, DirectPlayMode,
     DirectPlayModePref, HdrOverlayBrightness, HdrOverlayBrightnessPref, NextEpisodeMode, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsRecord,
-    ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipInterval, SkipIntervalPref, SubtitlePosition,
-    SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TrailerAutoplayPref, UnderPosters,
+    AutomaticForcedSubtitlesPref, ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipInterval, SkipIntervalPref, SubtitleBackground, SubtitleBackgroundPref, SubtitleEdge, SubtitleEdgePref, SubtitleFont, SubtitleFontPref, SubtitlePosition,
+    SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UnderPosters,
     UnderPostersPref,
 };
 use plx_plex::plex::session::prefs::{
-    MemoryEntry, ProfileKeyed, ProfileList, ProfileMemory, ProfileRecords, SettingsWrite, TrackMemoryEntry,
+    MemoryEntry, ProfileKeyed, ProfileList, ProfileMemory, ProfileRecords, RecentChannelEntry, SettingsWrite, TrackMemoryEntry,
 };
-use plx_plex::plex::session::{self, Seat, Session, SubtitleOffsetEntry};
+use plx_plex::plex::session::{self, Seat, Session, SubtitleOffsetEntry, VersionChoiceEntry};
 use plx_plex::plex::AudioEnhancements;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 
 // ---- the cell -------------------------------------------------------------------------------
 
-/// A value that packs into the one byte a [`LiveCell`] holds. The mapping is each type's own
+/// A value that packs into the 16 bits a [`LiveCell`] holds (most types use only the low byte; Under
+/// posters uses all sixteen). The mapping is each type's own
 /// in-memory index (the quality ladder's position, a tone's rung, an enhancement's two bits), so a
-/// cell reads exactly what the atomic it replaced read, and an out-of-range byte falls back to the
+/// cell reads exactly what the atomic it replaced read, and an out-of-range value falls back to the
 /// type's documented default, never to a neighbouring rung.
 pub trait Packed: Copy {
     /// What the cell holds before anything has restored it.
-    const SEED: u8;
-    fn to_u8(self) -> u8;
-    fn from_u8(b: u8) -> Self;
+    const SEED: u16;
+    fn to_bits(self) -> u16;
+    fn from_bits(b: u16) -> Self;
 }
 
 /// One live setting's process-global value. `set` is the ONLY writer, so there is one place a
 /// test-lock assertion, a publish counter or a future change notification goes.
 pub struct LiveCell<T: Packed> {
-    a: AtomicU8,
+    a: AtomicU16,
     /// Names the global in the test-lock panic.
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     name: &'static str,
@@ -79,8 +80,12 @@ pub struct LiveCell<T: Packed> {
 
 impl<T: Packed> LiveCell<T> {
     pub const fn new(name: &'static str) -> Self {
+        Self::with_seed(name, T::SEED)
+    }
+
+    const fn with_seed(name: &'static str, seed: u16) -> Self {
         LiveCell {
-            a: AtomicU8::new(T::SEED),
+            a: AtomicU16::new(seed),
             name,
             #[cfg(any(test, feature = "test-support"))]
             publishes: std::sync::atomic::AtomicU32::new(0),
@@ -90,7 +95,7 @@ impl<T: Packed> LiveCell<T> {
 
     /// Safe from any thread; a reader takes no lock.
     pub fn get(&self) -> T {
-        T::from_u8(self.a.load(Relaxed))
+        T::from_bits(self.a.load(Relaxed))
     }
 
     /// Publish `v`. A cell is a process global read without a lock, so in tests a write without
@@ -106,12 +111,12 @@ impl<T: Packed> LiveCell<T> {
             self.publishes.fetch_add(1, Relaxed);
             plx_base::testlock::assert_held(self.name);
         }
-        self.a.store(v.to_u8(), Relaxed);
+        self.a.store(v.to_bits(), Relaxed);
     }
 
-    /// The raw byte, for the tests that pin the packing.
+    /// The raw 16-bit value, for the tests that pin the packing.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn raw(&self) -> u8 {
+    pub fn raw(&self) -> u16 {
         self.a.load(Relaxed)
     }
 
@@ -136,24 +141,38 @@ macro_rules! live_cell {
 macro_rules! packed_by_index {
     ($($ty:ty = $seed:literal),* $(,)?) => {$(
         impl Packed for $ty {
-            const SEED: u8 = $seed;
-            fn to_u8(self) -> u8 { self.index() }
-            fn from_u8(b: u8) -> Self { <$ty>::from_index(b) }
+            const SEED: u16 = $seed;
+            fn to_bits(self) -> u16 { u16::from(self.index()) }
+            fn from_bits(b: u16) -> Self { <$ty>::from_index(u8::try_from(b).unwrap_or(u8::MAX)) }
         }
     )*};
 }
-packed_by_index!(DolbyVisionMode = 0, InstantDpadSeeking = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleSize = 1, SubtitlePosition = 0, SubtitleTone = 0, HdrOverlayBrightness = 1);
+packed_by_index!(DetailAutoplay = 0, MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, ReceiverAudio = 0, RemoteControl = 0, UriEngine = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleTone = 0, SubtitleFont = 0, SubtitleEdge = 1, SubtitleBackground = 0, HdrOverlayBrightness = 1);
+
+/// Packed as its px, so any size round-trips; its seed is Medium's.
+impl Packed for SubtitleSize {
+    const SEED: u16 = SubtitleSize::Medium.px();
+    fn to_bits(self) -> u16 { self.px() }
+    fn from_bits(b: u16) -> Self { SubtitleSize::from_px(b) }
+}
+
+/// Packed by its place on the px ladder; its seed is Low's place, not a literal.
+impl Packed for SubtitlePosition {
+    const SEED: u16 = SubtitlePosition::LOW.index() as u16;
+    fn to_bits(self) -> u16 { u16::from(self.index()) }
+    fn from_bits(b: u16) -> Self { SubtitlePosition::from_index(u8::try_from(b).unwrap_or(u8::MAX)) }
+}
 
 impl Packed for DirectPlayMode {
-    const SEED: u8 = 0;
-    fn to_u8(self) -> u8 {
+    const SEED: u16 = 0;
+    fn to_bits(self) -> u16 {
         match self {
             DirectPlayMode::Auto => 0,
             DirectPlayMode::Forced => 1,
             DirectPlayMode::Disabled => 2,
         }
     }
-    fn from_u8(b: u8) -> Self {
+    fn from_bits(b: u16) -> Self {
         match b {
             1 => DirectPlayMode::Forced,
             2 => DirectPlayMode::Disabled,
@@ -162,16 +181,17 @@ impl Packed for DirectPlayMode {
     }
 }
 
-/// Under posters is one byte: the title switch in bit 0, the details' ladder index in bits 1-3
-/// and "sort value Off" in bit 4 ([`UnderPosters::pack`]). The seed, 0, is the default (no title,
-/// year and length, sort value On), so a read
-/// before any restore is what the install did before the setting existed.
+/// Under posters is two bytes (the cell is 16 bits wide for it): the title switch in bit 0, "sort value
+/// Off" in bit 1, the movie parts in bits 2-8 and the TV show parts in bits 9-15, one bit per
+/// [`plx_plex::plex::session::DetailPart`] ([`UnderPosters::pack`]). The seed is the default's own
+/// packing (no title, year and length of a movie, year and seasons of a show, sort value On), so a
+/// read before any restore is what the install did before the setting existed.
 impl Packed for UnderPosters {
-    const SEED: u8 = 0;
-    fn to_u8(self) -> u8 {
+    const SEED: u16 = UnderPosters::DEFAULT.pack();
+    fn to_bits(self) -> u16 {
         self.pack()
     }
-    fn from_u8(b: u8) -> Self {
+    fn from_bits(b: u16) -> Self {
         UnderPosters::unpack(b)
     }
 }
@@ -179,11 +199,11 @@ impl Packed for UnderPosters {
 /// The hero trailer switch is one byte, 0 or 1. The seed is ON, the product default, so a read before
 /// any restore is what the install did before the setting existed.
 impl Packed for bool {
-    const SEED: u8 = 1;
-    fn to_u8(self) -> u8 {
-        self as u8
+    const SEED: u16 = 1;
+    fn to_bits(self) -> u16 {
+        self as u16
     }
-    fn from_u8(b: u8) -> Self {
+    fn from_bits(b: u16) -> Self {
         b != 0
     }
 }
@@ -194,12 +214,12 @@ impl Packed for bool {
 /// gate restores the session: no call path may turn a missing preference into Auto simply because
 /// initialization order changed.
 impl Packed for Quality {
-    const SEED: u8 = 1;
-    fn to_u8(self) -> u8 {
-        quality_index(self)
+    const SEED: u16 = 1;
+    fn to_bits(self) -> u16 {
+        u16::from(quality_index(self))
     }
-    fn from_u8(b: u8) -> Self {
-        quality_from_index(b)
+    fn from_bits(b: u16) -> Self {
+        quality_from_index(u8::try_from(b).unwrap_or(u8::MAX))
     }
 }
 
@@ -216,21 +236,26 @@ pub(super) fn quality_index(q: Quality) -> u8 {
 const ENH_BOOST_DIALOG: u8 = 1;
 const ENH_NORMALIZE_LOUDNESS: u8 = 2;
 impl Packed for AudioEnhancements {
-    const SEED: u8 = 0;
-    fn to_u8(self) -> u8 {
+    const SEED: u16 = 0;
+    fn to_bits(self) -> u16 {
         let boost = if self.boost_dialog { ENH_BOOST_DIALOG } else { 0 };
         let normalize = if self.normalize_loudness { ENH_NORMALIZE_LOUDNESS } else { 0 };
-        boost | normalize
+        u16::from(boost | normalize)
     }
-    fn from_u8(bits: u8) -> Self {
+    fn from_bits(bits: u16) -> Self {
         AudioEnhancements {
-            boost_dialog: bits & ENH_BOOST_DIALOG != 0,
-            normalize_loudness: bits & ENH_NORMALIZE_LOUDNESS != 0,
+            boost_dialog: bits & u16::from(ENH_BOOST_DIALOG) != 0,
+            normalize_loudness: bits & u16::from(ENH_NORMALIZE_LOUDNESS) != 0,
         }
     }
 }
 
 live_cell!(pub(super) INSTANT_DPAD_SEEKING: InstantDpadSeeking, "instant D-pad seeking");
+live_cell!(pub(super) REMOTE_CONTROL: RemoteControl, "remote control");
+live_cell!(pub(super) URI_ENGINE: UriEngine, "playback engine");
+live_cell!(pub(super) RECEIVER_AUDIO: ReceiverAudio, "receiver audio");
+live_cell!(pub(super) INTRO_SKIP: MarkerSkipMode, "intro skip");
+live_cell!(pub(super) CREDITS_SKIP: MarkerSkipMode, "credits skip");
 live_cell!(pub(super) DOLBY_VISION_MODE: DolbyVisionMode, "Dolby Vision mode");
 
 // ---- the cells ------------------------------------------------------------------------------
@@ -266,6 +291,18 @@ live_cell!(
     pub(super) SUBTITLE_SIZE: SubtitleSize, "subtitle size preference"
 );
 live_cell!(
+    /// The client-rendered text subtitles' typeface: the family the synthesized style names.
+    pub(super) SUBTITLE_FONT: SubtitleFont, "subtitle font preference"
+);
+live_cell!(
+    /// The edge around the client-rendered text subtitles' letters: the synthesized style's outline and shadow.
+    pub(super) SUBTITLE_EDGE: SubtitleEdge, "subtitle edge preference"
+);
+live_cell!(
+    /// The box behind the client-rendered text subtitles: the synthesized style's border style and box colour.
+    pub(super) SUBTITLE_BACKGROUND: SubtitleBackground, "subtitle background preference"
+);
+live_cell!(
     /// The client-rendered subtitle caption's vertical placement. Only the plain-text caption draw
     /// moves with this; image (PGS/VobSub) captions and native ASS/SSA keep their own placement.
     pub(super) SUBTITLE_POSITION: SubtitlePosition, "subtitle position preference"
@@ -274,6 +311,14 @@ live_cell!(
     /// How bright the player's overlay and captions are drawn while the picture is HDR. Read once per
     /// frame by the app's player draw (`route::overlay_gain`).
     pub(super) HDR_OVERLAY_BRIGHTNESS: HdrOverlayBrightness, "HDR overlay brightness preference"
+);
+live_cell!(
+    /// Whether the player HUD shows the projected local end time beside the remaining clock.
+    pub(super) HUD_END_TIME: bool, "estimated playback end time"
+);
+live_cell!(
+    /// What autoplays when opening a Detail page (`Trailers`, `ThemeMusic`, `Off`).
+    pub(super) DETAIL_AUTOPLAY: DetailAutoplay, "detail page autoplay"
 );
 live_cell!(
     /// The seated profile's current quality pick. An atomic rather than a field on `Session` because it
@@ -326,15 +371,52 @@ macro_rules! live_setting {
 
 live_setting!(DirectPlayModePref, DIRECT_PLAY_MODE, "direct play mode");
 live_setting!(InstantDpadSeekingPref, INSTANT_DPAD_SEEKING, "instant D-pad seeking");
+static REMOTE_CONTROL_PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl LiveSetting for RemoteControlPref {
+    fn live() -> RemoteControl { REMOTE_CONTROL.get() }
+    fn publish(v: RemoteControl) {
+        let _guard = REMOTE_CONTROL_PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        REMOTE_CONTROL.set(v);
+        plx_plex::plex::identity::set_pubsub_advertised(v == RemoteControl::On);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn publishes() -> u32 { REMOTE_CONTROL.publishes() }
+    fn log_label() -> &'static str { "remote control" }
+}
+live_setting!(UriEnginePref, URI_ENGINE, "playback engine");
+live_setting!(ReceiverAudioPref, RECEIVER_AUDIO, "receiver audio");
+live_setting!(IntroSkipPref, INTRO_SKIP, "intro skip");
+live_setting!(CreditsSkipPref, CREDITS_SKIP, "credits skip");
 live_setting!(DolbyVisionModePref, DOLBY_VISION_MODE, "Dolby Vision mode");
 live_setting!(DeckPressPref, DECK_PRESS, "deck press");
 live_setting!(UnderPostersPref, UNDER_POSTERS, "under posters");
+/// Whether the next playback starts in Forced only mode. This switch defaults off.
+static AUTOMATIC_FORCED_SUBTITLES: LiveCell<bool> =
+    LiveCell::with_seed("automatic forced subtitles", 0);
+live_setting!(AutomaticForcedSubtitlesPref, AUTOMATIC_FORCED_SUBTITLES, "automatic forced subtitles");
 live_setting!(SubtitleSizePref, SUBTITLE_SIZE, "subtitle size");
 live_setting!(SubtitlePositionPref, SUBTITLE_POSITION, "subtitle position");
+live_setting!(SubtitleFontPref, SUBTITLE_FONT, "subtitle font");
+live_setting!(SubtitleEdgePref, SUBTITLE_EDGE, "subtitle edge");
+live_setting!(SubtitleBackgroundPref, SUBTITLE_BACKGROUND, "subtitle background");
 live_setting!(HdrOverlayBrightnessPref, HDR_OVERLAY_BRIGHTNESS, "HDR overlay brightness");
 live_setting!(SubtitleTonePref, crate::player::SUBTITLE_TONE, "subtitle tone");
 live_setting!(AudioEnhancementsPref, crate::player::AUDIO_ENHANCEMENTS, "audio enhancements");
 live_setting!(TrailerAutoplayPref, crate::player::preview::TRAILER_AUTOPLAY, "hero trailer autoplay");
+live_setting!(HudEndTimePref, HUD_END_TIME, "estimated playback end time");
+impl LiveSetting for DetailAutoplayPref {
+    fn live() -> DetailAutoplay { DETAIL_AUTOPLAY.get() }
+    fn publish(v: DetailAutoplay) {
+        DETAIL_AUTOPLAY.set(v);
+        crate::player::preview::TRAILER_AUTOPLAY.set(v.allows_trailers());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn publishes() -> u32 { DETAIL_AUTOPLAY.publishes() }
+    fn log_label() -> &'static str { "detail page autoplay" }
+}
 live_setting!(NextEpisodeModePref, NEXT_EPISODE_MODE, "next episode mode",
     fn after_saved(mode: NextEpisodeMode) {
         plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
@@ -367,11 +449,13 @@ pub struct LiveRow {
     /// Always `S::SCOPE`; every live row is `Profile` since the nine moved (T-live checks it).
     pub scope: plx_plex::plex::session::prefs::Scope,
     restore: fn(&Preferences, Option<&ProfilePrefs>, &Overrides),
+    read: fn() -> u16,
 }
 
 impl LiveRow {
-    pub const fn of<S: LiveSetting>() -> LiveRow {
-        LiveRow { key: S::KEY, live: S::LIVE, scope: S::SCOPE, restore: restore_row::<S> }
+    pub const fn of<S: LiveSetting>() -> LiveRow where S::Value: Packed {
+        LiveRow { key: S::KEY, live: S::LIVE, scope: S::SCOPE, restore: restore_row::<S>,
+            read: || S::live().to_bits() }
     }
 }
 
@@ -382,17 +466,34 @@ pub const LIVE_ROWS: &[LiveRow] = &[
     LiveRow::of::<DirectPlayModePref>(),
     LiveRow::of::<SubtitleTonePref>(),
     LiveRow::of::<SubtitleSizePref>(),
+    LiveRow::of::<AutomaticForcedSubtitlesPref>(),
     LiveRow::of::<SubtitlePositionPref>(),
+    LiveRow::of::<SubtitleFontPref>(),
+    LiveRow::of::<SubtitleEdgePref>(),
+    LiveRow::of::<SubtitleBackgroundPref>(),
     LiveRow::of::<HdrOverlayBrightnessPref>(),
     LiveRow::of::<NextEpisodeModePref>(),
     LiveRow::of::<SkipIntervalPref>(),
     LiveRow::of::<InstantDpadSeekingPref>(),
+    LiveRow::of::<RemoteControlPref>(),
+    LiveRow::of::<UriEnginePref>(),
+    LiveRow::of::<ReceiverAudioPref>(),
     LiveRow::of::<DolbyVisionModePref>(),
+    LiveRow::of::<IntroSkipPref>(),
+    LiveRow::of::<CreditsSkipPref>(),
     LiveRow::of::<DeckPressPref>(),
     LiveRow::of::<UnderPostersPref>(),
     LiveRow::of::<AudioEnhancementsPref>(),
     LiveRow::of::<TrailerAutoplayPref>(),
+    LiveRow::of::<HudEndTimePref>(),
+    LiveRow::of::<DetailAutoplayPref>(),
 ];
+
+/// Capture the actual packed values of every live preference, in LIVE_ROWS order.
+/// The app compares these at its IO boundary; this is not a dirty flag or an event queue.
+pub fn preference_values() -> Vec<u16> {
+    LIVE_ROWS.iter().map(|row| (row.read)()).collect()
+}
 
 // ---- restore --------------------------------------------------------------------------------
 
@@ -456,7 +557,7 @@ pub trait MemoryTenant: MemoryEntry + Send + 'static {
 }
 
 /// What a mirror was seeded under: the revocation tenure, and the account stamp
-/// (`grant::account_key` of the account token).
+/// ([`plx_plex::plex::session::account_stamp`]).
 type Seed = (u64, String);
 
 struct MirrorState<R> {
@@ -497,10 +598,14 @@ impl<R: ProfileKeyed + Clone> KeyedMirror<R> {
     /// or account stamp; otherwise leave it, since it already holds everything the record does
     /// plus the writes still in flight.
     pub fn reseed(&self, record: &Session) {
-        let seed = (session::tenure(), plx_plex::plex::grant::account_key(&record.account_token));
+        let seed = (session::tenure(), plx_plex::plex::session::account_stamp(record));
         let mut state = self.lock();
         if state.seeded.as_ref() != Some(&seed) {
-            state.lists = R::slot(record).clone();
+            // An older build's records are stamped with the token fingerprint. Adopt them into
+            // this copy so a read under the owner stamp finds them. The file adopts on its next write.
+            let mut adopted = record.clone();
+            plx_plex::plex::session::prefs::adopt_legacy_token_stamps(&mut adopted);
+            state.lists = R::slot(&adopted).clone();
             state.seeded = Some(seed);
         }
     }
@@ -592,10 +697,27 @@ fn reseed_mirror<E: MemoryTenant>(record: &Session) {
 }
 
 /// Every tenant of the memory door, once. (The profiles' own player values are reseeded beside them.)
-pub const MEMORY_ROWS: &[MemoryRow] = &[MemoryRow::of::<SubtitleOffsetEntry>(), MemoryRow::of::<TrackMemoryEntry>()];
+pub const MEMORY_ROWS: &[MemoryRow] =
+    &[
+        MemoryRow::of::<SubtitleOffsetEntry>(),
+        MemoryRow::of::<TrackMemoryEntry>(),
+        MemoryRow::of::<VersionChoiceEntry>(),
+        MemoryRow::of::<RecentChannelEntry>(),
+    ];
 
 static SUBTITLE_OFFSETS: MemoryMirror<SubtitleOffsetEntry> = MemoryMirror::new();
 static TRACK_MEMORY: MemoryMirror<TrackMemoryEntry> = MemoryMirror::new();
+static VERSION_CHOICES: MemoryMirror<VersionChoiceEntry> = MemoryMirror::new();
+static RECENT_CHANNELS: MemoryMirror<RecentChannelEntry> = MemoryMirror::new();
+
+impl MemoryTenant for VersionChoiceEntry {
+    fn mirror() -> &'static MemoryMirror<Self> {
+        &VERSION_CHOICES
+    }
+    fn log_label() -> &'static str {
+        "version choice"
+    }
+}
 
 impl MemoryTenant for SubtitleOffsetEntry {
     fn mirror() -> &'static MemoryMirror<Self> {
@@ -627,12 +749,15 @@ impl MemoryTenant for SubtitleOffsetEntry {
 /// published"; the memory door asks the seat instead, so a run that never seated anybody (a dev
 /// token, a replay) cannot write to the owner's record of whatever account is on disk.
 ///
-/// Both tenants are account-bound, so the mirror write and the queued file write carry the account
-/// stamp (the mirror's, and the file's own `account_key`) and [`recall`] reads under it. `track_memory`
+/// Every tenant is account-bound, so the mirror write and the queued file write carry the account
+/// stamp (the mirror's seed, and the file's [`account_stamp`](plx_plex::plex::session::account_stamp))
+/// and [`recall`] reads under it. A queued write whose seed is neither the file's stamp nor its
+/// token fingerprint is dropped. `track_memory`
 /// is read through [`recall`] and [`recall_all`] and written here, by `commit_audio_pick` and
 /// `commit_subtitle_pick` (the track menu's pick) and by nothing else but the harness's
 /// `plxnative-trackmemory=clear` and `=fill` (`dev::scenarios::arm_track_memory`), which remove and
-/// write entries through this same door.
+/// write entries through this same door; `recent_channels` is read through [`recall_all`] and written
+/// here, by the app when a live channel's tune is admitted (`Bridge::note_live_tune`), where it is the ONE list: the Live TV store holds none of its own.
 pub fn remember<E: MemoryTenant>(
     user: &str,
     key: E::Key,
@@ -642,7 +767,7 @@ pub fn remember<E: MemoryTenant>(
         plx_base::eventlog::log(&format!("{}: not remembered — no profile seated", E::log_label()));
         return false;
     }
-    {
+    let stamp = {
         let mut state = E::mirror().lock();
         if !MemoryMirror::valid(&state) {
             drop(state);
@@ -651,13 +776,23 @@ pub fn remember<E: MemoryTenant>(
         }
         let stamp = MemoryMirror::stamp(&state).to_string();
         state.lists.upsert_with(user, &stamp, &key, f.clone());
-    }
+        stamp
+    };
     let user = user.to_string();
     session::queue_update(move |cur| {
-        // The file's own account: the guard has already dropped this edit if it is not the one
-        // the mirror was seeded under.
-        let stamp = if E::ACCOUNT_BOUND { plx_plex::plex::grant::account_key(&cur.account_token) } else { String::new() };
-        cur.with_memory::<E>(|m| m.upsert_with(&user, &stamp, &key, f))
+        let current = plx_plex::plex::session::account_stamp(cur);
+        let legacy = plx_plex::plex::grant::account_key(&cur.account_token);
+        if E::ACCOUNT_BOUND && stamp != current && stamp != legacy {
+            return None;
+        }
+        let mut next = cur.clone();
+        let adopted = plx_plex::plex::session::prefs::adopt_legacy_token_stamps(&mut next);
+        let write_stamp = if E::ACCOUNT_BOUND { plx_plex::plex::session::account_stamp(&next) } else { String::new() };
+        match next.with_memory::<E>(|m| m.upsert_with(&user, &write_stamp, &key, f)) {
+            Some(written) => Some(written),
+            None if adopted => Some(next),
+            None => None,
+        }
     })
 }
 
@@ -667,6 +802,15 @@ impl MemoryTenant for TrackMemoryEntry {
     }
     fn log_label() -> &'static str {
         "track memory"
+    }
+}
+
+impl MemoryTenant for RecentChannelEntry {
+    fn mirror() -> &'static MemoryMirror<Self> {
+        &RECENT_CHANNELS
+    }
+    fn log_label() -> &'static str {
+        "recent channels"
     }
 }
 
@@ -709,7 +853,7 @@ pub fn recall<E: MemoryTenant>(user: &str, key: &E::Key) -> Option<E> {
 /// without a stamp. It is the record
 /// stamped as the mirror is: a tenant that [adopts](MemoryEntry::ADOPTS_UNSTAMPED) unstamped
 /// records does not show the ones not yet adopted here (only [`recall`] falls back to them), and
-/// only `track_memory` is read this way.
+/// only `track_memory` and `recent_channels` are read this way.
 pub fn recall_all<E: MemoryTenant>(user: &str) -> Vec<E> {
     if !session::is_seated_as(user) {
         return Vec::new();
@@ -772,12 +916,23 @@ choices! {
     NextEpisode => NextEpisodeModePref,
     SkipInterval => SkipIntervalPref,
     InstantDpadSeeking => InstantDpadSeekingPref,
+    RemoteControl => RemoteControlPref,
+    UriEngine => UriEnginePref,
+    ReceiverAudio => ReceiverAudioPref,
     DolbyVision => DolbyVisionModePref,
+    IntroSkip => IntroSkipPref,
+    CreditsSkip => CreditsSkipPref,
     DeckPress => DeckPressPref,
     UnderPosters => UnderPostersPref,
-    TrailerAutoplay => TrailerAutoplayPref,
+    DetailAutoplay => DetailAutoplayPref,
+    HudEndTime => HudEndTimePref,
     SubtitleSize => SubtitleSizePref,
+    AutomaticForcedSubtitles => AutomaticForcedSubtitlesPref,
     SubtitlePosition => SubtitlePositionPref,
+    SubtitleFont => SubtitleFontPref,
+    SubtitleEdge => SubtitleEdgePref,
+    SubtitleBackground => SubtitleBackgroundPref,
+    SubtitleTone => SubtitleTonePref,
     HdrOverlayBrightness => HdrOverlayBrightnessPref,
 }
 
@@ -801,7 +956,7 @@ fn choose_via<S: LiveSetting>(v: S::Value, how: How, normalize: impl FnOnce(S::V
             }
             How::Optimistic(reply) => {
                 S::publish(v);
-                plx_machine::idle::invalidate();
+                // The input runner observes the live preference values.
                 if let Some(reply) = reply {
                     let _ = reply.send(false);
                 }
@@ -814,13 +969,13 @@ fn choose_via<S: LiveSetting>(v: S::Value, how: How, normalize: impl FnOnce(S::V
             let _ = plx_base::storage_worker::submit_retained(move || {
                 let saved = confirm_with::<S>(&write, v);
                 let _ = reply.send(saved);
-                plx_machine::idle::invalidate();
+                // Reply is the addressed completion; the worker claims no UI damage.
             });
         }
         How::Optimistic(reply) => {
             PROFILE_PREFS.put::<S>(&write, v);
             S::publish(v);
-            plx_machine::idle::invalidate();
+            // The input runner observes the live preference values.
             let _ = plx_base::storage_worker::submit_retained(move || {
                 let saved = persist_profile_pref::<S>(&write, v);
                 if !saved {
@@ -832,7 +987,7 @@ fn choose_via<S: LiveSetting>(v: S::Value, how: How, normalize: impl FnOnce(S::V
                 if let Some(reply) = reply {
                     let _ = reply.send(saved);
                 }
-                plx_machine::idle::invalidate();
+                // Reply is the addressed completion; the worker claims no UI damage.
             });
         }
     }
@@ -867,7 +1022,7 @@ fn confirm_with<S: LiveSetting>(write: &ProfileWrite, v: S::Value) -> bool {
         if session::current_seat() == write.seat() {
             S::publish(v);
         }
-        plx_machine::idle::invalidate();
+        // Confirmed live values are captured at the main-thread Bridge boundary.
         S::after_saved(v);
     }
     saved
@@ -895,6 +1050,38 @@ pub fn set_next_episode_mode(mode: NextEpisodeMode) -> bool { confirm::<NextEpis
 pub fn instant_dpad_seeking() -> InstantDpadSeeking { InstantDpadSeekingPref::live() }
 pub fn restore_instant_dpad_seeking(seeking: InstantDpadSeeking) { restore_live::<InstantDpadSeekingPref>(seeking) }
 
+pub fn remote_control() -> RemoteControl { RemoteControlPref::live() }
+pub fn restore_remote_control(mode: RemoteControl) { restore_live::<RemoteControlPref>(mode) }
+
+/// The seated profile's playback engine: `On` is the viewer's opt-in to the URI engine. The route
+/// owner snapshots it into `ResolveEnv` at the press, as the quality and the direct-play mode.
+pub fn uri_engine() -> UriEngine { UriEnginePref::live() }
+pub fn restore_uri_engine(engine: UriEngine) { restore_live::<UriEnginePref>(engine) }
+
+pub fn receiver_audio() -> ReceiverAudio { ReceiverAudioPref::live() }
+pub fn restore_receiver_audio(mode: ReceiverAudio) { restore_live::<ReceiverAudioPref>(mode) }
+
+static RECEIVER_OFFER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Published by the Bridge after device/capability probing so the resolve press snapshot reads it
+/// without reading process globals inside a machine.
+pub fn set_receiver_offer(offer: plx_os::tv::sound::ReceiverOffer) {
+    let v = match offer {
+        plx_os::tv::sound::ReceiverOffer::None => 0,
+        plx_os::tv::sound::ReceiverOffer::DtsCore => 1,
+        plx_os::tv::sound::ReceiverOffer::DtsCoreAndHbr => 2,
+    };
+    RECEIVER_OFFER.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn receiver_offer() -> plx_os::tv::sound::ReceiverOffer {
+    match RECEIVER_OFFER.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => plx_os::tv::sound::ReceiverOffer::DtsCore,
+        2 => plx_os::tv::sound::ReceiverOffer::DtsCoreAndHbr,
+        _ => plx_os::tv::sound::ReceiverOffer::None,
+    }
+}
+
 pub fn dolby_vision_mode() -> DolbyVisionMode { DolbyVisionModePref::live() }
 pub fn restore_dolby_vision_mode(mode: DolbyVisionMode) { restore_live::<DolbyVisionModePref>(mode) }
 
@@ -908,12 +1095,24 @@ pub fn restore_deck_press(mode: DeckPress) { restore_live::<DeckPressPref>(mode)
 /// Blocking persistence seam, as [`set_next_episode_mode`].
 pub fn set_deck_press(mode: DeckPress) -> bool { confirm::<DeckPressPref>(mode) }
 
+/// Whether the seated profile shows the projected end time in the player HUD.
+pub fn hud_end_time() -> bool { HudEndTimePref::live() }
+/// Restore the end-time cell from the active profile without writing it back.
+pub fn restore_hud_end_time(v: bool) { restore_live::<HudEndTimePref>(v) }
+
+/// What autoplays on a Detail page for the seated profile (`Trailers`, `ThemeMusic`, `Off`).
+pub fn detail_autoplay() -> DetailAutoplay { DetailAutoplayPref::live() }
+#[cfg(any(test, feature = "test-support"))]
+pub fn restore_detail_autoplay(v: DetailAutoplay) { restore_live::<DetailAutoplayPref>(v) }
+
 /// What sits under the focused poster, for the seated profile. Safe from any thread; a reader takes
 /// no lock.
 pub fn under_posters() -> UnderPosters { UnderPostersPref::live() }
 pub fn restore_under_posters(v: UnderPosters) { restore_live::<UnderPostersPref>(v) }
 /// Blocking persistence seam, as [`set_next_episode_mode`].
 pub fn set_under_posters(v: UnderPosters) -> bool { confirm::<UnderPostersPref>(v) }
+
+pub fn automatic_forced_subtitles() -> bool { AutomaticForcedSubtitlesPref::live() }
 
 pub fn subtitle_size() -> SubtitleSize { SubtitleSizePref::live() }
 pub fn restore_subtitle_size(size: SubtitleSize) { restore_live::<SubtitleSizePref>(size) }
@@ -928,6 +1127,27 @@ pub fn restore_subtitle_position(position: SubtitlePosition) { restore_live::<Su
 /// [`select_subtitle_size`] for the caption's vertical placement.
 pub fn select_subtitle_position(position: SubtitlePosition, reply: Option<Sender<bool>>) {
     choose::<SubtitlePositionPref>(position, How::Optimistic(reply));
+}
+
+pub fn subtitle_font() -> SubtitleFont { SubtitleFontPref::live() }
+pub fn restore_subtitle_font(font: SubtitleFont) { restore_live::<SubtitleFontPref>(font) }
+/// [`select_subtitle_size`] for the caption face.
+pub fn select_subtitle_font(font: SubtitleFont, reply: Option<Sender<bool>>) {
+    choose::<SubtitleFontPref>(font, How::Optimistic(reply));
+}
+
+pub fn subtitle_edge() -> SubtitleEdge { SubtitleEdgePref::live() }
+pub fn restore_subtitle_edge(edge: SubtitleEdge) { restore_live::<SubtitleEdgePref>(edge) }
+/// [`select_subtitle_size`] for the edge around the caption's letters.
+pub fn select_subtitle_edge(edge: SubtitleEdge, reply: Option<Sender<bool>>) {
+    choose::<SubtitleEdgePref>(edge, How::Optimistic(reply));
+}
+
+pub fn subtitle_background() -> SubtitleBackground { SubtitleBackgroundPref::live() }
+pub fn restore_subtitle_background(background: SubtitleBackground) { restore_live::<SubtitleBackgroundPref>(background) }
+/// [`select_subtitle_size`] for the box behind the caption.
+pub fn select_subtitle_background(background: SubtitleBackground, reply: Option<Sender<bool>>) {
+    choose::<SubtitleBackgroundPref>(background, How::Optimistic(reply));
 }
 
 pub fn hdr_overlay_brightness() -> HdrOverlayBrightness { HdrOverlayBrightnessPref::live() }
@@ -969,3 +1189,6 @@ pub fn set_default_quality(q: Quality) -> bool { confirm::<QualityPref>(q) }
 #[cfg(test)]
 #[path = "prefs_tests.rs"]
 mod prefs_tests;
+
+pub fn intro_skip() -> MarkerSkipMode { IntroSkipPref::live() }
+pub fn credits_skip() -> MarkerSkipMode { CreditsSkipPref::live() }

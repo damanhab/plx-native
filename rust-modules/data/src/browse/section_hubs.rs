@@ -57,7 +57,9 @@
 //! a refusal the store's next step settles. The owned Library emits `PublishShelves`;
 //! the application combines its visibility flags with live press state (a press holds only
 //! committed shelves; a page's first publication is never held by one) and delivers addressed
-//! `LibraryWork::Hubs` to `stores::browse`, which calls `kick` and gates staged publication.
+//! `LibraryWork::Hubs` to `stores::browse`, which calls `kick` and gates staged publication. The
+//! Settings Under posters pages also send `LibraryWork::Hubs { may_publish: true }` (for a library of
+//! a kind they have no poster of), with a `StoreWork::Browse` pump, until the section is published.
 //! It was dormant for one landing — deliberately, since a fetch is
 //! production network, task and retry behaviour and "fetched but not drawn" would not have been
 //! dormancy at all — and the screen that draws the shelves is what woke it.
@@ -66,11 +68,18 @@
 use plx_machine::job::{Job, Port};
 use plx_machine::machine::{Addr, MachineId, RequestId};
 use plx_plex::plex::{Client, ClientKey, ClientKeys, ServerId};
-use crate::pms::{clamp_hold, PmsMovie, HOLD_ROWS, MAX_SHELF_ITEMS};
+use crate::pms::{
+    clamp_hold, shelf_movie_bytes, ArcCache, PmsMovie, HOLD_ROWS, MAX_SHELF_ITEMS, RETAIN_BYTES_MAX,
+    RETAIN_ROWS_MAX, RETAIN_ROW_BYTES_MAX,
+};
 use crate::stores::paging::{self, Ask, PageInfo, Row, RowMode, RowState};
 use crate::stores::StoreJob;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+
+/// Stable ARC cache key for a section shelf row.
+type SecRowKey = (String, String);
 
 /// Items asked for per hub. The server defaults to 6 and honours at least 24 (§3a); it is
 /// items-per-hub and never changes how many hubs come back.
@@ -119,7 +128,9 @@ pub struct Shelf {
     /// `pms`'s whole-server id and does not appear here — see [`shelf_is_continue`].
     pub is_continue: bool,
     /// **This row is EPISODES, so it is drawn as landscape stills** rather than portrait posters —
-    /// see [`is_episode_shelf`] for why that is decided from the items and not from the hub.
+    /// see [`is_episode_shelf`] (which delegates to [`crate::pms::is_episode_hub`]) for why all
+    /// items must be episodes and why `Recently Added` hubs are still kept portrait by hub
+    /// identifier.
     pub landscape: bool,
     /// The window of the hub's listing the row holds: at most [`MAX_SHELF_ITEMS`] cards. Empty for a
     /// row the ring has given up (`shown > 0`), which the page draws as that many placeholders.
@@ -290,6 +301,14 @@ pub struct SecHubs {
     /// The row read a worker is out on, and whether the page withdrew it since: a withdrawn read is
     /// discarded when it lands, so its slide never reaches a window the reader has left.
     inflight: Option<(RowAsk, bool)>,
+    /// Adaptive Replacement Cache bounding this section's retained row metadata by row count
+    /// ([`RETAIN_ROWS_MAX`]) and estimated bytes ([`RETAIN_BYTES_MAX`]).
+    retention: ArcCache<SecRowKey>,
+    /// Retained rows outside the active hold band whose watch facts may be stale after a
+    /// foreground resume or cover re-read only read back `held_items()`.
+    stale_watch: HashSet<SecRowKey>,
+    /// Bounded watch-state read-back keys queued when stale retained rows enter the active band.
+    pending_reread: crate::stores::HeldKeys,
 }
 
 /// One read of a row's listing: a page the user walked to, or the row's window re-read because it
@@ -313,6 +332,18 @@ pub(super) struct HubAdapter {
 }
 
 impl SecHubs {
+    /// Has this section's shelves read been answered and committed at least once (even with no
+    /// shelves)? What a page that is only waiting for the answer asks ([`super::DirectoryView::kind_shelves_published`]).
+    pub(super) fn is_published(&self) -> bool {
+        self.published
+    }
+
+    /// A landed list read, held staged (what `hubs_land` does), for a test of the views over it.
+    #[cfg(test)]
+    pub(super) fn stage_for_test(&mut self, shelves: Vec<Shelf>) {
+        self.land_ok(shelves);
+    }
+
     pub(super) fn needs_tick(&self) -> bool {
         self.armed && (self.retry_left > 0 || self.notified_wait > 0 || self.notified_owed || (!self.published && self.first_paint_left > 0)
             || (self.owed && self.retry_left == 0) || self.ask_retry_left > 0 || self.row_wanted())
@@ -375,19 +406,130 @@ impl SecHubs {
         }
     }
 
-    /// The page holds rows `lo..=hi`: rows that left the range give their cards up, rows that
-    /// entered it are read again. Returns whether anything the page can see changed.
+    /// Mark every retained shelf outside the active `held()` band as having missed a watch-state
+    /// read-back (e.g. foreground resume or cover re-read). When any of those rows later enters
+    /// the active hold band, [`Self::set_hold`] queues its keys in `pending_reread` without
+    /// blanking or reloading the shelf's cards.
+    pub(super) fn mark_watch_stale(&mut self) {
+        let (lo, hi) = self.held();
+        for (row, shelf) in self.committed.iter().enumerate() {
+            if (lo..=hi).contains(&row) || shelf.released() { continue; }
+            self.stale_watch.insert((shelf.id.clone(), shelf.key.clone()));
+        }
+    }
+
+    /// Drain bounded watch-state read-back keys queued when stale retained rows entered `held()`.
+    pub(super) fn take_pending_reread_keys(&mut self) -> crate::stores::HeldKeys {
+        std::mem::take(&mut self.pending_reread)
+    }
+
+    /// Apply this section's [`ArcCache`] policy, pinning rows inside `self.held()`, promoting
+    /// revisited held rows `T1 -> T2`, and releasing any evicted/refused unpinned rows back to
+    /// descriptors. Returns `true` iff at least one shelf in `self.committed` was released.
+    fn settle_arc(&mut self, admit_all: bool) -> bool {
+        let (lo, hi) = self.held();
+        let mut pinned_set: HashSet<SecRowKey> = HashSet::with_capacity(HOLD_ROWS);
+        let mut row_by_key: HashMap<SecRowKey, usize> = HashMap::with_capacity(self.committed.len());
+        let mut held_rows: Vec<(usize, SecRowKey)> = Vec::with_capacity(HOLD_ROWS);
+
+        for (row, shelf) in self.committed.iter().enumerate() {
+            let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+            row_by_key.insert(key.clone(), row);
+            if (lo..=hi).contains(&row) {
+                pinned_set.insert(key.clone());
+                held_rows.push((row, key));
+            }
+        }
+
+        if admit_all {
+            for shelf in self.committed.iter() {
+                if shelf.released() {
+                    let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                    if self.retention.contains_resident(&key) {
+                        self.retention.remove(&key);
+                    }
+                }
+            }
+            self.retention.retain_keys(&|k| row_by_key.contains_key(k));
+            self.stale_watch.retain(|k| row_by_key.contains_key(k));
+        }
+
+        let pinned = |k: &SecRowKey| pinned_set.contains(k);
+        let mut evicted_in_pass: HashSet<SecRowKey> = HashSet::new();
+
+        for (row, key) in &held_rows {
+            let shelf = &self.committed[*row];
+            if !shelf.released() {
+                let bytes = shelf_movie_bytes(&shelf.items);
+                let out = self.retention.touch(key.clone(), bytes, &pinned);
+                evicted_in_pass.extend(out.evicted);
+            }
+        }
+
+        // Skip any key already evicted earlier in this same pass so an evicted later shelf cannot
+        // re-admit itself and desynchronize `retention` from the shelves released below.
+        if admit_all {
+            for shelf in self.committed.iter() {
+                if shelf.released() { continue; }
+                let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                if pinned_set.contains(&key) || evicted_in_pass.contains(&key) { continue; }
+                let bytes = shelf_movie_bytes(&shelf.items);
+                let out = self.retention.sync_resident(key.clone(), bytes, &pinned);
+                if !out.admitted {
+                    evicted_in_pass.insert(key);
+                }
+                evicted_in_pass.extend(out.evicted);
+            }
+        }
+
+        evicted_in_pass.extend(self.retention.enforce_budget(&pinned));
+        if evicted_in_pass.is_empty() {
+            return false;
+        }
+
+        // Reconcile shelf cards against the final ARC resident set: release ONLY shelves that are
+        // NOT resident in `self.retention`.
+        let mut changed = false;
+        let shelves = Arc::make_mut(&mut self.committed);
+        for key in evicted_in_pass {
+            if self.retention.contains_resident(&key) { continue; }
+            self.stale_watch.remove(&key);
+            if let Some(&row) = row_by_key.get(&key) {
+                if let Some(shelf) = shelves.get_mut(row) {
+                    if release_shelf(shelf) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Records the active viewport hold band `lo..=hi`, updates ARC recency/frequency for the held
+    /// rows, evicts any over-budget unpinned rows back to descriptors, and queues bounded
+    /// watch-state read-backs for any stale retained rows entering the band. Returns whether
+    /// anything published changed.
     fn set_hold(&mut self, lo: usize, hi: usize) -> bool {
         if self.hold == Some((lo, hi)) { return false; }
         self.hold = Some((lo, hi));
         self.stalled.clear();
-        let range = self.held();
-        let outside = |shelves: &[Shelf]| shelves.iter().enumerate().any(|(row, shelf)|
-            !(range.0..=range.1).contains(&row) && !shelf.released());
-        if !outside(&self.committed) { return false; }
-        settle(Arc::make_mut(&mut self.committed).as_mut_slice(), range);
-        self.revised();
-        true
+        let changed = self.settle_arc(false);
+        if !self.stale_watch.is_empty() {
+            let (clamped_lo, clamped_hi) = self.held();
+            for (row, shelf) in self.committed.iter().enumerate() {
+                if !(clamped_lo..=clamped_hi).contains(&row) || shelf.released() { continue; }
+                let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                if self.stale_watch.remove(&key) {
+                    for item in &shelf.items {
+                        crate::stores::push_held(&mut self.pending_reread, item.sid, &item.rk);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.revised();
+        }
+        changed
     }
 
     /// A row read has landed. `None` is a failed read. A page replaces the row's window (a page that
@@ -440,6 +582,33 @@ impl SecHubs {
         shelf.row = next.row;
         shelf.shown = 0;
         shelf.epoch = shelf.epoch.wrapping_add(1);
+        let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+        self.stale_watch.remove(&key);
+        let bytes = shelf_movie_bytes(&shelf.items);
+        let (lo, hi) = self.held();
+        let mut pinned_set: HashSet<SecRowKey> = HashSet::with_capacity(HOLD_ROWS);
+        for (row, s) in self.committed.iter().enumerate() {
+            if (lo..=hi).contains(&row) {
+                pinned_set.insert((s.id.clone(), s.key.clone()));
+            }
+        }
+        let pinned = |k: &SecRowKey| pinned_set.contains(k);
+        let out = self.retention.touch(key.clone(), bytes, &pinned);
+        let mut to_release = out.evicted;
+        if !out.admitted {
+            to_release.push(key);
+        }
+        to_release.extend(self.retention.enforce_budget(&pinned));
+        if !to_release.is_empty() {
+            let shelves = Arc::make_mut(&mut self.committed);
+            for ev in to_release {
+                if self.retention.contains_resident(&ev) { continue; }
+                self.stale_watch.remove(&ev);
+                if let Some(s) = shelves.iter_mut().find(|s| s.is(&ev.0, &ev.1)) {
+                    let _ = release_shelf(s);
+                }
+            }
+        }
         self.revised();
         true
     }
@@ -577,12 +746,20 @@ impl SecHubs {
         }
         match self.staged.take() {
             Some(mut s) => {
-                // A refresh brings every row's preview. A row the reader had walked, or whose cards
-                // the ring had taken, keeps its window and descriptor and takes only the fresh total,
-                // so it comes back where it was.
-                carry_windows(&self.committed, Arc::make_mut(&mut s).as_mut_slice());
-                settle(Arc::make_mut(&mut s).as_mut_slice(), self.held());
+                // A refresh brings every row's preview. A row the reader had walked keeps its
+                // window and takes the fresh metadata, and any row already retained in memory
+                // stays populated across the commit subject to the section's ARC retention budget.
+                let preserved = carry_windows(&self.committed, Arc::make_mut(&mut s).as_mut_slice());
                 self.committed = s;
+                // Any row whose cards came fresh from the server has current watch state; rows
+                // whose old cached cards were carried over keep any pending stale_watch flag.
+                for shelf in self.committed.iter() {
+                    let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                    if !preserved.contains(&key) {
+                        self.stale_watch.remove(&key);
+                    }
+                }
+                let _ = self.settle_arc(true);
                 self.published = true;
                 self.revised();
                 true
@@ -673,7 +850,26 @@ impl super::BrowseState {
                 Flight::Row => st.hubs.inflight = None,
             }
         }
-        plx_machine::idle::invalidate();
+
+    }
+
+    /// When a section-table prune bumps `epoch` and drops in-flight hub requests keyed on the old
+    /// table indices, re-arm surviving sections so list/row reads are not stranded behind stale-epoch
+    /// discards or a cleared `hubs_flight`.
+    pub(super) fn hubs_on_epoch_prune(&mut self, old_to_new: &[Option<usize>]) {
+        let list_sec = self
+            .hubs_flight
+            .take()
+            .and_then(|out| matches!(out.flight, Flight::List).then_some(out.sec))
+            .and_then(|old| old_to_new.get(old).copied().flatten());
+        for (idx, st) in self.states.iter_mut().enumerate() {
+            st.hubs.inflight = None;
+            if st.hubs.armed
+                && (list_sec == Some(idx) || (!st.hubs.published && st.hubs.fails == 0))
+            {
+                st.hubs.owed = true;
+            }
+        }
     }
 
     /// Reads one row's window: a page the reader walked to, or the cards of a row that came back
@@ -742,7 +938,7 @@ impl super::BrowseState {
                     plx_base::eventlog::log(&format!("libhubs: section {} row {} read failed", result.sec, ask.id));
                 }
                 let moved = state.hubs.land_row(&ask, shelf);
-                plx_machine::idle::invalidate();
+
                 return moved || failed;
             }
             Outcome::List(Some(parsed)) => {
@@ -768,7 +964,7 @@ impl super::BrowseState {
                 state.hubs.owed = true;
             }
         }
-        plx_machine::idle::invalidate();
+
         true
     }
 
@@ -855,9 +1051,49 @@ impl super::BrowseState {
     }
 
     pub(super) fn hubs_commit_staged(&mut self, sec: usize, may_move: bool) -> bool {
-        self.state_mut(sec)
+        let committed = self.state_mut(sec)
             .map(|s| s.hubs.commit_staged(may_move))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if committed {
+            self.enforce_cross_section_budget(sec);
+        }
+        committed
+    }
+
+    /// Keep total retained metadata bytes across all loaded Library sections within
+    /// [`RETAIN_BYTES_MAX`] by releasing inactive sections' non-held rows to descriptors if
+    /// multiple large or hostile sections are opened in the same session.
+    fn enforce_cross_section_budget(&mut self, active_sec: usize) {
+        let total: usize = self.states().iter().map(|st| st.hubs.retention.resident_bytes()).sum();
+        if total <= RETAIN_BYTES_MAX {
+            return;
+        }
+        let mut remaining = total;
+        for (idx, st) in self.states_mut().iter_mut().enumerate() {
+            if idx == active_sec || remaining <= RETAIN_BYTES_MAX { continue; }
+            let before = st.hubs.retention.resident_bytes();
+            if before == 0 { continue; }
+            let range = st.hubs.held();
+            let changed = {
+                let shelves = Arc::make_mut(&mut st.hubs.committed);
+                let mut any = false;
+                for (row, shelf) in shelves.iter_mut().enumerate() {
+                    if (range.0..=range.1).contains(&row) || shelf.released() { continue; }
+                    let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                    if release_shelf(shelf) {
+                        st.hubs.retention.remove(&key);
+                        st.hubs.stale_watch.remove(&key);
+                        any = true;
+                    }
+                }
+                any
+            };
+            if changed {
+                st.hubs.revised();
+                let after = st.hubs.retention.resident_bytes();
+                remaining = remaining.saturating_sub(before.saturating_sub(after));
+            }
+        }
     }
 
     pub(super) fn hubs_set_watched_local(&mut self, at: &crate::viewstate::ViewAt, on: bool) -> bool {
@@ -911,21 +1147,35 @@ impl super::BrowseState {
     }
 }
 
-/// A refresh's rows, with the windows the old rows had walked to or given up carried over them.
-fn carry_windows(old: &[Shelf], new: &mut [Shelf]) {
+/// A refresh's rows, preserving walked windows and any already-retained cards if a staged row
+/// arrived as a released descriptor. Returns the set of `(id, key)` pairs whose old cards were
+/// carried over rather than replaced by fresh server cards.
+fn carry_windows(old: &[Shelf], new: &mut [Shelf]) -> HashSet<SecRowKey> {
+    let mut preserved = HashSet::new();
     for shelf in new {
-        let Some(was) = old.iter().find(|was| was.is(&shelf.id, &shelf.key))
-            .filter(|was| was.released() || was.offset > 0 || was.end > HUB_FETCH_COUNT as usize
-                || was.row != RowState::default() && !matches!(was.row.mode, RowMode::Unprobed)) else { continue };
+        let Some(was) = old.iter().find(|was| was.is(&shelf.id, &shelf.key)) else { continue };
         let total = shelf.total;
         let (title, link, landscape) = (shelf.title.clone(), shelf.link.clone(), shelf.landscape);
+        if shelf.released() && !was.released() {
+            *shelf = was.clone();
+            (shelf.title, shelf.link, shelf.landscape, shelf.total) = (title, link, landscape, total);
+            preserved.insert((shelf.id.clone(), shelf.key.clone()));
+            continue;
+        }
+        let walked = was.offset > 0 || was.end > HUB_FETCH_COUNT as usize
+            || (was.row != RowState::default() && !matches!(was.row.mode, RowMode::Unprobed));
+        if !walked {
+            continue;
+        }
         if was.released() && !plx_plex::plex::is_pageable_hub_key(&shelf.key) {
-            // nothing but the refresh's own preview says what the row shows now; the ring gives it up again
+            // nothing but the refresh's own preview says what the row shows now
             continue;
         }
         *shelf = was.clone();
         (shelf.title, shelf.link, shelf.landscape, shelf.total) = (title, link, landscape, total);
+        preserved.insert((shelf.id.clone(), shelf.key.clone()));
     }
+    preserved
 }
 
 /// The read describes the server from when it was requested: the view-state edits published since
@@ -1081,6 +1331,18 @@ pub fn released_rows_for_owner_test(state: &super::BrowseState, sec: usize) -> (
     let Some(st) = state.states().get(sec) else { return (Vec::new(), (0, 0)) };
     let released = st.hubs.committed.iter().enumerate().filter(|(_, shelf)| shelf.released()).map(|(row, _)| row).collect();
     (released, st.hubs.held())
+}
+
+/// TEST ONLY: release rows outside `(lo, hi)` to placeholders so screen-level placeholder layout
+/// and focus-reconciliation tests can exercise released rows while production retains all rows.
+#[cfg(any(test, feature = "test-support"))]
+pub fn release_outside_hold_for_owner_test(state: &mut super::BrowseState, sec: usize, lo: usize, hi: usize) {
+    let Some(st) = state.state_mut(sec) else { return };
+    st.hubs.hold = Some((lo, hi));
+    let range = st.hubs.held();
+    if settle(Arc::make_mut(&mut st.hubs.committed).as_mut_slice(), range) {
+        st.hubs.revised();
+    }
 }
 
 /// A read of row `row` of section `sec` lands through [`SecHubs::land_row`], the real landing: the
@@ -1438,11 +1700,11 @@ pub(super) fn read_shelf(sid: ServerId, window: &Shelf, ask: &RowAsk,
 /// answered with 6 hubs of which 5 were empty), so this is required rather than tidy: a client
 /// that draws what it is given draws five headings over nothing.
 ///
-/// Every hub the server sends is published, each as a descriptor (heading, key, total, the count of
-/// cards it showed) and, for the rows in `hold`, its preview cards; the ring ([`settle`]) gives the
-/// others' cards up here so a 400-row library never holds 4,800 of them. Each row is its preview
-/// and then its listing: a row whose key the pager reads starts `Unprobed` and its first forward
-/// ask compares the preview with the listing ([`paging::read_row`]).
+/// Every hub the server sends is published and retains its preview cards in memory (bounded to
+/// `HUB_FETCH_COUNT` / `MAX_SHELF_ITEMS` cards per row), so scrolling past `HOLD_ROWS` and back up
+/// needs no serial re-fetches. Each row is its preview and then its listing: a row whose key the
+/// pager reads starts `Unprobed` and its first forward ask compares the preview with the listing
+/// ([`paging::read_row`]).
 pub fn parse_hubs(mc: &plx_plex::plex::MediaContainer, sid: ServerId, section: i64) -> Parsed {
     parse_hubs_held(mc, sid, section, (0, HOLD_ROWS - 1))
 }
@@ -1452,38 +1714,50 @@ pub struct Parsed {
     pub shelves: Vec<Shelf>,
 }
 
-/// [`parse_hubs`] with the rows the page holds cards for named.
+/// [`parse_hubs`] with the active viewport hold band named; rows beyond the shared ARC fetch
+/// budget ([`RETAIN_ROWS_MAX`] rows, [`RETAIN_BYTES_MAX`] bytes, [`RETAIN_ROW_BYTES_MAX`] per
+/// unheld row) drop straight to descriptors during parsing so worker memory stays strictly bounded.
 pub fn parse_hubs_held(
     mc: &plx_plex::plex::MediaContainer,
     sid: ServerId,
     section: i64,
     hold: (usize, usize),
 ) -> Parsed {
-    let mut out = Vec::new();
-    parse_window(&mut out, &mc.hub, sid, section, hold);
-    Parsed { shelves: out }
+    let mut state = ParseState::default();
+    parse_window(&mut state, &mc.hub, sid, section, hold);
+    Parsed { shelves: state.shelves }
 }
 
-/// A section's hub list read in windows of hubs ([`paging::read_hub_list`]), each window parsed into
-/// `out` as it arrives and its rows outside `hold` given up before the next is read: a long list
-/// holds the held rows and one window of previews at once. `read(Some(req))` is one window and
-/// `read(None)` the whole list, for a server that ignores the window.
+/// A section's hub list read in windows of hubs ([`paging::read_hub_list`]) so each HTTP response
+/// stays bounded, retaining parsed preview cards up to the shared ARC fetch budget and releasing
+/// excess unheld rows straight to descriptors as each window arrives. `read(Some(req))` is one
+/// window and `read(None)` the whole list, for a server that ignores the window.
 pub fn parse_hub_list(
     sid: ServerId,
     section: i64,
     hold: (usize, usize),
     read: impl FnMut(Option<plx_plex::plex::PageReq>) -> Option<plx_plex::plex::MediaContainer>,
 ) -> Option<Parsed> {
-    paging::read_hub_list(read, Vec::new, |out, hubs| parse_window(out, hubs, sid, section, hold))
-        .map(|shelves| Parsed { shelves })
+    paging::read_hub_list(read, ParseState::default, |state, hubs| parse_window(state, hubs, sid, section, hold))
+        .map(|state| Parsed { shelves: state.shelves })
 }
 
-/// One run of the hub list appended to `out`, which holds the rows before it: a row's number is its
-/// place in `out`, so the held range is exact however the list was cut into windows.
-fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerId, section: i64, hold: (usize, usize)) {
-    let base = out.len();
+#[derive(Default)]
+struct ParseState {
+    shelves: Vec<Shelf>,
+    retained_rows: usize,
+    retained_bytes: usize,
+}
+
+/// One run of the hub list appended to `state.shelves`, enforcing the shared ARC fetch budget so
+/// an oversized or hostile hub list never spikes memory while parsing.
+fn parse_window(state: &mut ParseState, hubs: &[plx_plex::plex::Hub], sid: ServerId, section: i64, hold: (usize, usize)) {
+    let (lo, hi) = clamp_hold(hold);
     #[cfg(test)]
-    let before: usize = out.iter().map(|shelf| shelf.items.len()).sum();
+    let base = state.shelves.len();
+    #[cfg(test)]
+    let before: usize = state.shelves.iter().map(|shelf| shelf.items.len()).sum();
+    let mut window = Vec::new();
     for hub in hubs {
         let (positions, items): (Vec<usize>, Vec<PmsMovie>) = hub
             .metadata
@@ -1502,9 +1776,9 @@ fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerI
         if !pageable && (hub.more || hub.total() > hub.metadata.len()) {
             if let Some(line) = paging::unpaged_line(&hub.hub_identifier, &hub.key) { plx_base::eventlog::log(&line); }
         }
-        out.push(Shelf { epoch: 0,
+        window.push(Shelf { epoch: 0,
             is_continue: shelf_is_continue(&hub.hub_identifier, &hub.key),
-            landscape: is_episode_shelf(&items),
+            landscape: is_episode_shelf(&hub.hub_identifier, &items),
             id: hub.hub_identifier.clone(),
             key: hub.key.clone(),
             link: plx_plex::plex::collections::promoted_collection_link(
@@ -1527,34 +1801,64 @@ fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerI
         });
     }
     #[cfg(test)]
-    PEAK_CARDS.with(|peak| peak.set(peak.get().max(before + out[base..].iter().map(|shelf| shelf.items.len()).sum::<usize>())));
-    settle_from(out, base, hold);
+    PEAK_CARDS.with(|peak| peak.set(peak.get().max(before + window.iter().map(|shelf| shelf.items.len()).sum::<usize>())));
+    #[cfg(test)]
+    let _ = base;
+    for mut shelf in window {
+        let row = state.shelves.len();
+        let in_hold = (lo..=hi).contains(&row);
+        let bytes = shelf_movie_bytes(&shelf.items);
+        let keep = if in_hold {
+            true
+        } else {
+            bytes <= RETAIN_ROW_BYTES_MAX
+                && state.retained_rows < RETAIN_ROWS_MAX
+                && state.retained_bytes.saturating_add(bytes) <= RETAIN_BYTES_MAX
+        };
+        if keep {
+            state.retained_rows += 1;
+            state.retained_bytes = state.retained_bytes.saturating_add(bytes);
+        } else {
+            let _ = release_shelf(&mut shelf);
+        }
+        state.shelves.push(shelf);
+    }
+}
+
+/// Release one shelf's card payload back to a lightweight descriptor if reloadable.
+fn release_shelf(shelf: &mut Shelf) -> bool {
+    if shelf.released() { return false; }
+    let pageable = plx_plex::plex::is_pageable_hub_key(&shelf.key);
+    if !paging::release_row(pageable, &mut shelf.row, shelf.items.iter().map(|item| item.rk.as_str())) {
+        return false;
+    }
+    shelf.shown = shelf.items.len();
+    shelf.items = Vec::new();
+    shelf.positions = Vec::new();
+    true
 }
 
 // The most cards a read has held at once, as a test reads it back.
 #[cfg(test)]
 thread_local! { pub(crate) static PEAK_CARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// Gives the cards of every row outside the held range up to its descriptor. A row the pager reads
-/// comes back from its listing; any other comes back through the rating keys it showed
-/// ([`paging::release_row`]), and a row that shows a card with no rating key has no way back and
-/// keeps its cards. Returns whether any row changed.
+/// TEST ONLY: gives the cards of every row outside the held range up to its descriptor.
+/// Production retains row metadata through [`SecHubs::settle_arc`].
+#[cfg(any(test, feature = "test-support"))]
 fn settle(shelves: &mut [Shelf], hold: (usize, usize)) -> bool {
     settle_from(shelves, 0, hold)
 }
 
-/// [`settle`] for the rows from `base` on, which are the only ones a window just appended.
+/// TEST ONLY: [`settle`] for the rows from `base` on.
+#[cfg(any(test, feature = "test-support"))]
 fn settle_from(shelves: &mut [Shelf], base: usize, hold: (usize, usize)) -> bool {
     let (lo, hi) = clamp_hold(hold);
     let mut changed = false;
     for (row, shelf) in shelves.iter_mut().enumerate().skip(base) {
         if (lo..=hi).contains(&row) || shelf.released() { continue; }
-        let pageable = plx_plex::plex::is_pageable_hub_key(&shelf.key);
-        if !paging::release_row(pageable, &mut shelf.row, shelf.items.iter().map(|item| item.rk.as_str())) { continue; }
-        shelf.shown = shelf.items.len();
-        shelf.items = Vec::new();
-        shelf.positions = Vec::new();
-        changed = true;
+        if release_shelf(shelf) {
+            changed = true;
+        }
     }
     changed
 }
@@ -1575,20 +1879,12 @@ impl std::fmt::Debug for Shelf {
     }
 }
 
-/// **Is this row EPISODES?** — decided from the ITEMS, never from the hub.
-///
-/// A TV section's `Recently Released Episodes` row is the case this exists for: every item is an
-/// episode, and an episode's `thumb` is deliberately substituted with its SHOW's poster
-/// (`pms::parse_item`, so a portrait card is not filled with a 16:9 still). Drawn as posters, four
-/// recent episodes of one show are four identical tiles — which answers "which show" and cannot
-/// answer "which episode" at all. Drawn as stills they are four different pictures.
-///
-/// From the items because a hub's own `type` can be `mixed` and its identifier is not a promise
-/// about its contents — the same reason `parse_hubs` reads each item's own `type`. ALL of them must
-/// be episodes: one film in the row would be letterboxed into a landscape slot, and a row that
-/// changes shape when a single item lands is worse than one that is consistently portrait.
-fn is_episode_shelf(items: &[PmsMovie]) -> bool {
-    !items.is_empty() && items.iter().all(|m| m.kind == 3)
+/// **Is this row EPISODES?** — delegates to the shared [`crate::pms::is_episode_hub`] rule so
+/// Recommended and Home classify episode shelves identically: all items must be episodes, and
+/// `Recently Added` hubs (`tv.recentlyadded.<id>`, `home.television.recent`) stay portrait because
+/// PMS mixes shows, seasons and episodes in them across pages.
+fn is_episode_shelf(hub_id: &str, items: &[PmsMovie]) -> bool {
+    crate::pms::is_episode_hub(hub_id, items.iter())
 }
 
 /// Is this the section's own Continue Watching row?
@@ -1859,7 +2155,7 @@ mod tests {
     /// against a plain `hub.title.clone()` before the override was wired in.
     #[test]
     fn a_be_ui_localizes_the_section_recently_added_hub_and_leaves_an_unknown_one_alone() {
-        let _thread_locale = plx_platform::i18n::language_on_this_thread_for_test(plx_platform::i18n::Preference::Be);
+        let _thread_locale = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::Be);
         let json = r#"{"MediaContainer":{"Hub":[
           {"hubIdentifier":"tv.recentlyadded.1","title":"Recently Added","type":"mixed",
            "Metadata":[{"ratingKey":"2001","type":"show","title":"Beta","thumb":"/t/2001"}]},
@@ -1982,20 +2278,25 @@ mod tests {
             ..Default::default()
         };
         // several episodes of ONE show — the hard case, and the one that looks broken today
-        assert!(is_episode_shelf(&[
-            ep("Caminandes"),
-            ep("Caminandes"),
-            ep("Caminandes")
-        ]));
+        assert!(is_episode_shelf(
+            "tv.recentlyreleased.2",
+            &[ep("Caminandes"), ep("Caminandes"), ep("Caminandes")]
+        ));
         // …and of different shows
-        assert!(is_episode_shelf(&[ep("A"), ep("B")]));
+        assert!(is_episode_shelf("tv.recentlyviewedepisodes.2", &[ep("A"), ep("B")]));
+
+        // Recently Added TV stays portrait even when page 1 happens to be all single episodes:
+        // PMS mixes shows, seasons and episodes in it, so page 2 (or the next season added) would
+        // otherwise land in a 16:9 slot or flip the row's shape.
+        assert!(!is_episode_shelf("tv.recentlyadded.2", &[ep("A"), ep("B")]));
+        assert!(!is_episode_shelf("home.television.recent", &[ep("A"), ep("B")]));
 
         // ALL of them, though: one film in the row would be letterboxed into a landscape slot, and
         // a row that changes shape when a single item lands is worse than a consistently portrait one
-        assert!(!is_episode_shelf(&[ep("A"), film.clone()]));
-        assert!(!is_episode_shelf(&[film.clone()]));
+        assert!(!is_episode_shelf("tv.recentlyreleased.2", &[ep("A"), film.clone()]));
+        assert!(!is_episode_shelf("tv.recentlyreleased.2", &[film.clone()]));
         // …and an empty row is not a landscape row, it is a row that gets dropped
-        assert!(!is_episode_shelf(&[]));
+        assert!(!is_episode_shelf("tv.recentlyreleased.2", &[]));
     }
 
     // ---- the publication machine, on the pure struct -----------------------------------------
@@ -2637,5 +2938,253 @@ mod tests {
             state.hubs_tick_all(&adapter, &ClientKeys::default(), &mut Vec::new());
         }
         assert_eq!(owed_by_server(&state, SERVER_A), [false, false], "and no more than one");
+    }
+
+    #[test]
+    fn reconcile_prune_rearms_surviving_hubs_after_epoch_bump() {
+        use super::super::{BrowseAdapter, BrowseRosterInput, BrowseState, SecKind};
+        use crate::stores::StoreJob;
+        use plx_plex::plex::session::prefs::put_own_server_catalog;
+        use plx_plex::plex::session::{CachedSection, CachedServerCatalog, HomePins, PinnedLib, Session};
+        use plx_plex::plex::{ClientFacts, ClientKey};
+
+        let mut session = Session {
+            client_id: "cid".into(),
+            account_token: "acct".into(),
+            home_pins: vec![HomePins {
+                user: String::new(),
+                asked: true,
+                on: vec![
+                    PinnedLib { machine_id: "m1".into(), key: 1, ..Default::default() },
+                    PinnedLib { machine_id: "m1".into(), key: 3, ..Default::default() },
+                ],
+                off: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let stamp = plx_plex::plex::session::account_stamp(&session);
+        put_own_server_catalog(
+            &mut session.prefs.profile_prefs,
+            "",
+            &stamp,
+            vec![CachedServerCatalog {
+                machine_id: "m1".into(),
+                sections: vec![
+                    CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() },
+                    CachedSection { key: 2, title: "Stale".into(), kind: "movie".into() },
+                    CachedSection { key: 3, title: "TV Shows".into(), kind: "show".into() },
+                ],
+                live_tv_channels: None,
+            }],
+        );
+        let sid = ServerId::from_raw(61);
+        let key = ClientKey { instance: 1, token: 1, grant: 1 };
+        let keys = ClientKeys::captured(
+            sid,
+            1,
+            1,
+            [(
+                sid,
+                Some(key),
+                ClientFacts {
+                    machine_id: "m1".to_owned(),
+                    described: None,
+                    source: None,
+                    stream_allowed: true,
+                },
+            )],
+        );
+        let mut state = BrowseState::default();
+        let seat = plx_plex::plex::session::Seat::Seated { user: String::new(), stamp: stamp.clone() };
+        let inp = BrowseRosterInput {
+            tenure: 0,
+            keys: &keys,
+            session: &session,
+            visible_generation: 0,
+            settled: true,
+            profile_key: "",
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
+        };
+        state.sync_roster_owned(&inp);
+        let adapter = Arc::new(BrowseAdapter::default());
+        let mut jobs = Vec::new();
+        // Kick hubs for surviving section idx=2 (key=3), leaving its list read in flight on the old epoch.
+        state.hubs_kick(2, &adapter, &keys, &mut jobs);
+        assert_eq!(jobs.len(), 1);
+        let Some(StoreJob::BrowseHubs(job, port)) = jobs.pop() else {
+            panic!("expected BrowseHubs job");
+        };
+        let pre_prune_epoch = job.req.epoch;
+
+        // Live discovery prunes key=2 (idx=1), bumping epoch and shifting key=3 to idx=1.
+        state.reconcile_sections_for_test(
+            0,
+            Some(vec![(1, "Movies".into(), SecKind::Movie), (3, "TV Shows".into(), SecKind::Show)]),
+            &session,
+            "",
+        );
+        assert_ne!(state.table_epoch(), pre_prune_epoch);
+        // Old-epoch completion arrives late and is dropped cleanly by hubs_land.
+        port.done(
+            job.addr,
+            BrowseHubsAnswer(HubResult {
+                gen: job.addr.req.0,
+                epoch: pre_prune_epoch,
+                sec: 2,
+                key: job.req.key,
+                outcome: Outcome::List(None),
+            }),
+        );
+        assert!(!state.hubs_land(&adapter, &plx_machine::landgate::Gate::default(), &keys));
+
+        // Surviving section idx=1 (key=3) was re-armed and immediately re-emits its BrowseHubs job.
+        let mut retry_jobs = Vec::new();
+        state.hubs_kick(1, &adapter, &keys, &mut retry_jobs);
+        assert_eq!(retry_jobs.len(), 1, "surviving section must re-arm instead of stranding after epoch prune");
+        let Some(StoreJob::BrowseHubs(next_job, _)) = retry_jobs.pop() else {
+            panic!("expected re-armed BrowseHubs job");
+        };
+        assert_eq!(next_job.req.sec, 1);
+        assert_eq!(next_job.req.epoch, state.table_epoch());
+    }
+
+    #[test]
+    fn reconcile_kind_change_bumps_epoch_discards_stale_hubs_and_directory_and_rearms_siblings() {
+        use super::super::{BrowseAdapter, BrowseRosterInput, BrowseState, DirectoryResult, GenreEntry, LibraryType, SecKind};
+        use crate::stores::StoreJob;
+        use plx_plex::plex::session::prefs::put_own_server_catalog;
+        use plx_plex::plex::session::{CachedSection, CachedServerCatalog, HomePins, PinnedLib, Session};
+
+        let _serial = plx_base::testlock::serial();
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("m1", "127.0.0.1", 9, "tok-kind", "cid");
+        let client = plx_plex::plex::client_for(sid).unwrap();
+        let mut keys = ClientKeys::default();
+        keys.refill_roster(
+            sid,
+            1,
+            1,
+            [sid],
+            plx_plex::plex::client_for,
+            plx_plex::plex::server_facts,
+            plx_plex::plex::server_probe_result,
+        );
+
+        let mut session = Session {
+            client_id: "cid".into(),
+            account_token: "acct".into(),
+            home_pins: vec![HomePins {
+                user: String::new(),
+                asked: true,
+                on: vec![
+                    PinnedLib { machine_id: "m1".into(), key: 1, ..Default::default() },
+                    PinnedLib { machine_id: "m1".into(), key: 2, ..Default::default() },
+                ],
+                off: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let stamp = plx_plex::plex::session::account_stamp(&session);
+        put_own_server_catalog(
+            &mut session.prefs.profile_prefs,
+            "",
+            &stamp,
+            vec![CachedServerCatalog {
+                machine_id: "m1".into(),
+                sections: vec![
+                    CachedSection { key: 1, title: "Library One".into(), kind: "movie".into() },
+                    CachedSection { key: 2, title: "Sibling Shows".into(), kind: "show".into() },
+                ],
+                live_tv_channels: None,
+            }],
+        );
+        let mut state = BrowseState::default();
+        let seat = plx_plex::plex::session::Seat::Seated { user: String::new(), stamp: stamp.clone() };
+        let inp = BrowseRosterInput {
+            tenure: 0,
+            keys: &keys,
+            session: &session,
+            visible_generation: 0,
+            settled: true,
+            profile_key: "",
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
+        };
+        state.sync_roster_owned(&inp);
+        let adapter = Arc::new(BrowseAdapter::default());
+        let mut jobs = Vec::new();
+        // Put idx=0 hubs read in flight, then arm sibling idx=1 while the single-flight claim is busy.
+        state.hubs_kick(0, &adapter, &keys, &mut jobs);
+        let Some(StoreJob::BrowseHubs(old_job, old_port)) = jobs.pop() else {
+            panic!("expected BrowseHubs job for idx=0");
+        };
+        state.hubs_kick(1, &adapter, &keys, &mut jobs);
+        assert!(jobs.is_empty());
+        let pre_change_epoch = old_job.req.epoch;
+
+        adapter.genres.claim(0);
+        adapter.genres.post(
+            DirectoryResult {
+                epoch: pre_change_epoch,
+                sec: 0,
+                client,
+                token_gen: client.token_gen(),
+                library_type: LibraryType::Primary,
+                list: vec![GenreEntry { id: "stale-movie-genre".into(), title: "Stale Movie Genre".into() }],
+                ok: true,
+                letters: None,
+            },
+            |_| true,
+        );
+
+        // Live discovery changes key=1 (idx=0) from Movie -> Show without pruning any row.
+        state.reconcile_sections_for_test(
+            0,
+            Some(vec![(1, "Library One".into(), SecKind::Show), (2, "Sibling Shows".into(), SecKind::Show)]),
+            &session,
+            "",
+        );
+        assert_ne!(state.table_epoch(), pre_change_epoch, "kind change must bump table_epoch");
+
+        // Stale pre-change Genres landing must be discarded rather than setting genres_done/genres on idx=0.
+        assert!(!state.land_directory_owned_with_gate(
+            &plx_machine::landgate::Gate::default(),
+            &adapter.genres,
+            |s, list, _, _| {
+                s.genres_done = true;
+                s.genres = Arc::new(list);
+            },
+        ));
+        assert!(state.states()[0].genres.is_empty());
+
+        // Stale pre-change BrowseHubs landing for idx=0 is also discarded cleanly.
+        old_port.done(
+            old_job.addr,
+            BrowseHubsAnswer(HubResult {
+                gen: old_job.addr.req.0,
+                epoch: pre_change_epoch,
+                sec: 0,
+                key: old_job.req.key,
+                outcome: Outcome::List(None),
+            }),
+        );
+        assert!(!state.hubs_land(&adapter, &plx_machine::landgate::Gate::default(), &keys));
+
+        // Sibling idx=1 was re-armed after the epoch bump and re-emits its BrowseHubs read cleanly.
+        let mut retry_jobs = Vec::new();
+        state.hubs_kick(1, &adapter, &keys, &mut retry_jobs);
+        assert_eq!(retry_jobs.len(), 1, "sibling section must re-arm after kind-change epoch bump");
+        let Some(StoreJob::BrowseHubs(next_job, _)) = retry_jobs.pop() else {
+            panic!("expected re-armed sibling BrowseHubs job");
+        };
+        assert_eq!(next_job.req.sec, 1);
+        assert_eq!(next_job.req.epoch, state.table_epoch());
+
+        plx_plex::plex::reset_servers_for_test();
     }
 }

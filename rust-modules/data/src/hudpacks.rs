@@ -1,3 +1,4 @@
+#![deny(clippy::wildcard_enum_match_arm)]
 //! The player-HUD package store: which packages are installed, which one is selected, and the rules
 //! that admit a new one (`docs/hud-plugins.md`, "Storage per install mode", "Trust and safety").
 //!
@@ -19,9 +20,10 @@
 //! "fits every language" and not "under its cost ceiling".
 //! Nothing is decided before that answer, and the sha the store trusts is always its own.
 //!
-//! **Layout** per candidate directory: `packs/<sha256>.plxhud.json` (content-addressed, so an update is
-//! a new file), `installed.json` (id -> sha, source, installed-at), `drop/` (the sideload drop folder).
-//! `index-cache.json` belongs to the registry gallery (PR13) and is neither read nor written here.
+//! **Layout** per candidate directory: `packs/<sha256>.plxhud` (content-addressed, so an update is
+//! a new file), `installed.json` (id -> sha, source, installed-at, and for a package fetched from a development
+//! source the address it came from), `drop/` (the sideload drop folder).
+//! `index-cache.json` is the registry gallery's dated conditional-GET cache of the signed index ([`catalog`], verified again on every load); boot reads cached revocations, while only a settings visit authorizes an index GET.
 //! A listing reads every candidate; one sha found in two of them is one package; for one id the higher
 //! `version` wins, and on a tie the earlier candidate.
 //!
@@ -32,17 +34,21 @@
 //! installed one of its id only with a strictly higher `version` ([`Semver`]). `builtin:classic` is
 //! refused from every source: the built-in entry is compiled in, always listed, always selectable.
 //!
-//! **Unreadable is not empty.** An `installed.json` that is missing is an empty candidate, free to take
-//! the first install. One that failed to read, is not JSON, or says it is from a newer layout is listed
-//! as far as it parses and never written (an install goes to the next candidate, a removal reports
-//! itself incomplete), and a partial view never overwrites what it did not see: a record this build
-//! cannot read (a source or a sha it does not know) and the fields of a record it can read that a later
-//! build added are written back unchanged by every rewrite of their file. Only an install of the same
-//! id replaces an unreadable record (the list never shows it, so no one could remove it; the install
-//! says so with [`Notice::ReplacedUnreadable`]), and a removal of the id takes it out.
+//! **A development source is remembered** (PR15). An install from an address whose [`Address::dev_source`] is set (an
+//! `http://` URL on a private LAN address: an author's machine) records that address with the package, and
+//! [`Entry::dev_source`] hands it back, so the Settings page can send the same [`HudEvent::Fetch`] again and
+//! the author sees the next build through the same confirmation. No other source records an address. An address a
+//! record could not have been written with (not a development one, or on a record of another source) is dropped
+//! on read, never obeyed.
 //!
-//! **Work is sequential**: at most one request is in flight, so a runner may execute effects in the
-//! order they are pushed and memory stays bounded by one file, with no cap on how many packages exist.
+//! A missing installed index is an empty writable candidate. An invalid, unreadable or unsupported
+//! index is read-only in its entirety. Installs use another candidate, and the original index and its
+//! potentially referenced archives stay on disk. Current records bind the archive SHA and both format
+//! axes, which are checked against the manifest returned by the validator.
+//!
+//! **Package work is sequential**: at most one package request is in flight, so a runner may execute its effects in
+//! order and memory stays bounded by one package, with no cap on how many packages exist. The independent catalog
+//! machine may read or fetch concurrently; its response and cache have their own byte bounds and generation.
 //! A `Refresh` replaces work in flight, so it ends an install, a fetch, a held offer or a removal it displaces with a notice and,
 //! once the indexes are read again, deletes the packs that work may have left that no index names (an
 //! unreadable index shields its candidate). A process that dies mid-install is not covered: the store
@@ -61,10 +67,15 @@
 //! | `Removed` | idle | `WriteFile(installed.json)` per candidate holding a record of the id (an unreadable one too), `Delete(pack)`; `Selection(builtin)` when the selected one went |
 //! | `Selected` | any | `Selection(id)` for the built-in or a listed, loadable package; else not handled |
 //!
+//! | `Catalog` | its own addressed phase | bounded cache read/write or conditional index GET; cached revocations apply at boot, network only on settings Open |
+//! | `FetchRegistry` | idle, compatible current index entry | exact-hash GET, validate identity and formats, then hold the same confirmation offer as an address fetch |
+//! | `CancelRegistry` | matching pending fetch/validation/offer | abandon unconfirmed work; confirmed atomic installs continue |
+//!
 //! A pair not listed (a result for a tag nothing awaits, an install while busy) is [`Handled::No`] and
 //! changes nothing. A runner that loses an answer is recovered by the next `Refresh`.
 
 pub mod address;
+pub mod catalog;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -73,7 +84,7 @@ use std::sync::Arc;
 use plx_base::sha256::sha256;
 use plx_machine::machine::Handled;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Map;
 
 /// The id of the built-in HUD: compiled in, always listed, always selectable, and claimed by no file.
 /// The same literal as `appkit::hud_format::schema::BUILTIN_CLASSIC_ID` (the format accepts it so the
@@ -82,14 +93,25 @@ use serde_json::{Map, Value};
 /// (`app/adapters/huds.rs::tests`).
 pub const BUILTIN_CLASSIC: &str = "builtin:classic";
 
+/// The manifest/index identifier bound, shared with the appkit descriptor walker.
+pub const MAX_PACKAGE_ID_BYTES: usize = 256;
+
+/// A reverse-DNS package identity, including the reserved embedded Classic identity.
+pub fn valid_package_id(text: &str) -> bool {
+    if text == BUILTIN_CLASSIC {
+        return true;
+    }
+    text.len() <= MAX_PACKAGE_ID_BYTES
+        && text.contains('.')
+        && text.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-'))
+        && text.split('.').all(|label| matches!(label.bytes().next(), Some(byte) if byte.is_ascii_lowercase()))
+}
+
 const PACKS_DIR: &str = "packs";
 const DROP_DIR: &str = "drop";
 const INDEX_FILE: &str = "installed.json";
-const PACK_SUFFIX: &str = ".plxhud.json";
-/// The `v` of an `installed.json` this build writes. A build that adds a field to a record keeps `v`
-/// (an older build carries the field through, [`Record::extra`]); a change an older build could not
-/// carry through (a new top-level key, a different meaning for a field) raises it, and an older build
-/// then reads the file and never writes it.
+const PACK_SUFFIX: &str = ".plxhud";
+/// The strict installed-index contract this build reads and writes.
 const INDEX_FORMAT: u64 = 1;
 
 // ---------------------------------------------------------------------------------------------
@@ -137,10 +159,20 @@ impl std::fmt::Debug for Sha {
 
 /// A package's `version`: numeric `MAJOR.MINOR.PATCH` (the format admits no pre-release or build
 /// metadata), ordered field by field. It only orders updates of one id.
+///
+/// For app/release update comparisons where `-dev` / `-nightly-*` / `-rc.*` pre-release order
+/// matters, use `crate::update_check::AppVersion` instead; `Semver::app_release` deliberately
+/// strips those suffixes so HUD compatibility compares targeted release triples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Semver(u64, u64, u64);
 
 impl Semver {
+    /// Numeric release targeted by an app build, including development/nightly and build suffixes.
+    /// Package versions stay strict through `parse`; app compatibility ignores those suffixes.
+    pub fn app_release(text: &str) -> Option<Self> {
+        Self::parse(text.split(['-', '+']).next()?)
+    }
+
     /// `None` for anything but three plain decimal numbers (no sign, no leading zero) joined by dots.
     pub fn parse(text: &str) -> Option<Self> {
         fn number(part: &str) -> Option<u64> {
@@ -209,7 +241,8 @@ pub struct Meta {
     pub id: String,
     pub name: String,
     pub version: String,
-    pub format: String,
+    pub package_format: String,
+    pub hud_format: String,
 }
 
 /// Why a package that parsed cannot run on this app. A file that stays on disk with one of these is
@@ -222,6 +255,8 @@ pub enum Unloadable {
     OlderFormat,
     /// Outside the package's own `app.min`/`app.max`.
     AppRange,
+    /// This exact archive was withdrawn by the registry, regardless of its install source.
+    Revoked,
 }
 
 /// The runner's answer to a [`HudEffect::Validate`]: `admit`'s strict parse, invariants and app-range check, reduced to what
@@ -309,7 +344,7 @@ pub struct Setup {
     /// the validator enforces too; also bounds an `installed.json`) and the most an install may carry.
     /// `Setup::default()` leaves it 0, so an `Install` before the first `Refresh` is refused as
     /// [`Refusal::TooLarge`]: the runner that wires the store (`app/adapters/huds.rs`) sets it from `appkit`'s
-    /// `MAX_PACKAGE_BYTES` in the `Setup` it sends.
+    /// `MAX_ARTIFACT_BYTES` in the `Setup` it sends.
     pub max_pack_bytes: usize,
 }
 
@@ -345,14 +380,18 @@ pub enum Notice {
     Removed { id: String },
     /// Some candidate kept the entry (its index could not be rewritten), so the id may list again.
     RemoveIncomplete { id: String },
-    /// An install took the place of a record of its id in `installed.json` that this build cannot read
-    /// (so the list never showed it). Sent just before `Installed`.
-    ReplacedUnreadable { id: String },
 }
 
 /// The events [`HudStore::step`] takes.
 #[derive(Debug)]
 pub enum HudEvent {
+    /// A registry settings visit, boot cache load or addressed cache/HTTP result. Boot never authorizes a GET.
+    Catalog(catalog::Event),
+    /// Fetch a compatible catalog package. The hash is looked up again in the checked index.
+    FetchRegistry { sha: Sha, app: String, language: String },
+    /// The initiating detail page was destroyed. Pending download/validation/offers may be abandoned;
+    /// an already-confirmed atomic installation continues.
+    CancelRegistry { sha: Sha },
     /// HUD settings opened (or the store started): forget the listing and read every candidate. Always
     /// taken, and it replaces whatever is in flight. A listing is dropped silently. An install ends
     /// with [`Notice::NotWritten`] and a removal with [`Notice::RemoveIncomplete`] (the listing that
@@ -391,6 +430,10 @@ pub enum HudEvent {
 /// The work the store asks of the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HudEffect {
+    /// Registry cache IO or a conditional, redirect-free index request.
+    Catalog(catalog::CatalogEffect),
+    /// A catalog-bound package GET; no redirects and no account headers.
+    FetchRegistry { tag: Tag, package: catalog::Package, max_bytes: usize },
     /// List a directory: [`HudEvent::Scanned`].
     ScanDir { tag: Tag, at: Loc },
     /// Read a file, at most `max_bytes`: [`HudEvent::Read`].
@@ -429,6 +472,10 @@ pub struct Entry {
     /// The profile's selection names this row. It may name a package that cannot load: what plays is
     /// [`HudStore::resolved`].
     pub selected: bool,
+    /// The development source it was installed from: the `http://` address of an author's machine on the
+    /// home network, recorded with the package so the Settings page can fetch the next build of it again
+    /// (PR15). `None` for the built-in and for every package that did not come from such an address.
+    pub dev_source: Option<address::Address>,
 }
 
 /// A fetched package the store holds for the viewer to confirm: what the prompt shows, and the sha
@@ -437,7 +484,7 @@ pub struct Entry {
 pub struct OfferView {
     pub sha: Sha,
     pub meta: Meta,
-    /// Always [`Source::Address`] today; carried so the prompt reads the trust tier from the source.
+    /// The verified fetch source; the prompt distinguishes registry review from an address install.
     pub source: Source,
     /// The address the bytes came from.
     pub from: Option<address::Address>,
@@ -466,14 +513,24 @@ struct Record {
     sha: Sha,
     source: Source,
     at: u64,
-    /// The fields of the entry this build does not know (a later build added them): written back with
-    /// it by every rewrite, and gone with it when the record is replaced or removed.
-    extra: Map<String, Value>,
+    package_format: String,
+    hud_format: String,
+    /// The development source the bytes came from: only ever an address install's, and only a [`Address::dev_source`].
+    from: Option<address::Address>,
 }
 
 impl Record {
-    fn new(sha: Sha, source: Source, at: u64) -> Self {
-        Record { sha, source, at, extra: Map::new() }
+    fn new(sha: Sha, source: Source, at: u64, package_format: &str, hud_format: &str) -> Self {
+        Record { sha, source, at, package_format: package_format.into(), hud_format: hud_format.into(), from: None }
+    }
+
+    /// Move the previous operation out so its payload and cancellation debt stay owned.
+
+
+    /// This record with the development source `from` names, when a record of `self.source` may carry one.
+    fn from_dev_source(mut self, from: Option<&address::Address>) -> Self {
+        self.from = from.filter(|address| self.source == Source::Address && address.dev_source()).cloned();
+        self
     }
 }
 
@@ -483,16 +540,13 @@ enum Access {
     #[default]
     Writable,
     /// What is there could not be read whole (a read failure, text that is not JSON, a layout from a
-    /// newer build): it is listed as far as it parses and never written, so a partial view cannot
-    /// overwrite what it did not see.
+    /// newer build). Its contents are never used for mutation or rewritten from a partial view.
     ReadOnly,
 }
 
 #[derive(Clone, Default)]
 struct Dir {
     index: Index,
-    /// The entries of the file this build cannot read, written back unchanged with every rewrite.
-    kept: Map<String, Value>,
     access: Access,
 }
 
@@ -558,6 +612,7 @@ struct Offer {
     /// Where the bytes came from, for the prompt: the address of a fetch.
     from: Option<address::Address>,
     bytes: Arc<[u8]>,
+    expected: Option<catalog::Package>,
 }
 
 enum Write {
@@ -571,7 +626,7 @@ enum Step {
     /// A drop file is being read again so that what is installed is what was listed.
     Reading { sha: Sha, now: u64 },
     /// A fetch is in flight.
-    Fetching { address: address::Address },
+    Fetching { address: address::Address, expected: Option<catalog::Package> },
     Validating(Offer),
     /// A validated fetch waits for the viewer to confirm or decline (`offer.now` is `None`).
     Offered { offer: Offer, meta: Meta },
@@ -596,7 +651,6 @@ struct Rewrite {
     tag: Tag,
     dir: usize,
     index: Index,
-    kept: Map<String, Value>,
     /// The packs the removed records named (a record this build cannot read may name one too).
     gone: Vec<Sha>,
 }
@@ -619,6 +673,7 @@ pub struct HudStore {
     selected: String,
     op: Op,
     tags: u32,
+    catalog: catalog::Catalog,
 }
 
 impl Default for HudStore {
@@ -637,10 +692,739 @@ impl HudStore {
             selected: BUILTIN_CLASSIC.to_string(),
             op: Op::Idle,
             tags: 0,
+            catalog: catalog::Catalog::default(),
         }
     }
 
+    /// Move the old operation out with its payload and cancellation debt.
+fn transition(&mut self, ev: HudEvent, fx: &mut Vec<HudEffect>) -> Handled {
+let handled = 'reduce: {
+let (ev,): (HudEvent,) = (ev,);
+
+        match ev {
+            HudEvent::Catalog(event) => {
+                let mut work = Vec::new();
+                let handled = self.catalog.step(event, &mut work);
+                fx.extend(work.into_iter().map(HudEffect::Catalog));
+                if handled { Handled::Yes } else { Handled::No }
+            }
+            HudEvent::CancelRegistry { sha } => {
+                let cancels = match &self.op {
+                    Op::Installing(Installing { step: Step::Fetching { expected: Some(p), .. }, .. }) => p.sha() == sha,
+                    Op::Installing(Installing { step: Step::Validating(offer) | Step::Offered { offer, .. }, .. }) =>
+                        offer.source == Source::Registry && offer.sha == sha && offer.now.is_none(),
+                    Op::Idle | Op::Listing(_) | Op::Installing(_) | Op::Removing(_) => false,
+                };
+                if cancels { drop(std::mem::replace(&mut self.op, Op::Idle)); Handled::Yes } else { Handled::No }
+            }
+            HudEvent::FetchRegistry { sha, app, language } => {
+                if self.busy() || self.catalog.snapshot().revoked(sha).is_some() { break 'reduce Handled::No }
+                let Some(package) = self.catalog.snapshot().index.as_ref().and_then(|i| i.entries.iter().find(|p| p.sha() == sha))
+                    .filter(|p| p.compatible(&app, &language, self.setup.max_pack_bytes)).cloned() else { break 'reduce Handled::No };
+                let Ok(address) = address::parse(&package.url) else { break 'reduce Handled::No };
+                let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+                fx.push(HudEffect::FetchRegistry { tag, package: package.clone(), max_bytes: self.setup.max_pack_bytes });
+                drop(std::mem::replace(&mut self.op, Op::Installing(Installing { tag, step: Step::Fetching { address, expected: Some(package) } })));
+                Handled::Yes
+            }
+            HudEvent::Refresh { setup, selected } => {
+                // Always taken: it is how a store whose runner lost an answer recovers. Whatever it
+                // displaces wrote atomically and put the index last, so disk is consistent, and the
+                // answers the displaced work is still owed carry a stale tag.
+                {
+let (setup, selected,): (Setup, String,) = (setup, selected,);
+
+        let stray = {
+
+        let at = |candidates: &[Candidate], dir: usize, sha: Sha| candidates.get(dir).map(|c| (c.dir.clone(), sha));
+        let mut stray = Vec::new();
+        match std::mem::replace(&mut self.op, Op::Idle) {
+            Op::Idle | Op::Listing(_) => {}
+            Op::Installing(Installing { step, .. }) => {
+                let sha = match step {
+                    Step::Reading { sha, .. } => Some(sha),
+                    // A fetch that has not answered has no bytes, so no sha.
+                    Step::Fetching { .. } => None,
+                    Step::Validating(offer) | Step::Offered { offer, .. } => Some(offer.sha),
+                    Step::Writing { offer, dir, what, .. } => {
+                        // The pack is down or on its way. If the index write reached the disk the id's
+                        // old pack is the unlisted one, if not the new one is: only a re-read says.
+                        stray.extend(at(&self.setup.candidates, dir, offer.sha));
+                        if let Write::Index { replaced: Some(old), .. } = what {
+                            stray.extend(at(&self.setup.candidates, dir, old).filter(|_| old != offer.sha));
+                        }
+                        Some(offer.sha)
+                    }
+                };
+                Self::notice(fx, Notice::NotWritten { sha });
+            }
+            Op::Removing(Removing { id, flight, .. }) => {
+                if let Some(Rewrite { dir, gone, .. }) = flight {
+                    // The rewrite may have reached the disk: the packs it unlisted are the stray ones.
+                    stray.extend(gone.into_iter().filter_map(|sha| at(&self.setup.candidates, dir, sha)));
+                }
+                Self::notice(fx, Notice::RemoveIncomplete { id });
+            }
+        }
+        stray
+
+};
+        let n = setup.candidates.len();
+        self.dirs = vec![Dir::default(); n];
+        self.packs.clear();
+        self.drops.clear();
+        self.selected = if selected.is_empty() { BUILTIN_CLASSIC.to_string() } else { selected };
+        self.setup = setup;
+        let mut todo: VecDeque<Job> = (0..n).map(Job::Index).collect();
+        todo.push_back(Job::Plan);
+        todo.extend((0..n).map(Job::Scan));
+        // Issue the next listing request, or finish.
+        let next = 'advance: {
+let (mut listing,): (Listing,) = (Listing { todo, flight: None, stray },);
+
+        while let Some(job) = listing.todo.pop_front() {
+            let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+            let effect = match &job {
+                Job::Plan => {
+                    self.reclaim(std::mem::take(&mut listing.stray), fx);
+                    for planned in self.plan_packs().into_iter().rev() {
+                        listing.todo.push_front(planned);
+                    }
+                    continue;
+                }
+                Job::Index(dir) => self.read(tag, *dir, INDEX_FILE.to_string()),
+                Job::Pack { sha, dirs } => match dirs.front() {
+                    Some(dir) => self.read(tag, *dir, pack_rel(*sha)),
+                    None => continue,
+                },
+                Job::Scan(dir) => HudEffect::ScanDir { tag, at: self.loc(*dir, DROP_DIR.to_string()) },
+                Job::Drop { dir, name } => self.read(tag, *dir, format!("{DROP_DIR}/{name}")),
+            };
+            fx.push(effect);
+            listing.flight = Some(Flight { tag, job, stage: Stage::Io });
+            break 'advance Op::Listing(listing);
+        }
+        Op::Idle
+
+};
+                    drop(std::mem::replace(&mut self.op, next));
+
+};
+                Handled::Yes
+            }
+            HudEvent::Selected { id } => 'select: {
+let (id,): (String,) = (id,);
+
+        let allowed = id == BUILTIN_CLASSIC
+            || self.winners().get(id.as_str()).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none());
+        if !allowed {
+            break 'select Handled::No;
+        }
+        self.selected = id.clone();
+        fx.push(HudEffect::Selection { id });
+        Handled::Yes
+
+},
+            HudEvent::Install { bytes, source, now } => {
+                if self.busy() {
+                    break 'reduce Handled::No;
+                }
+                let sha = Sha::of(&bytes);
+                if bytes.len() > self.setup.max_pack_bytes {
+                    fx.push(HudEffect::Notice(Notice::Refused { sha, reason: Refusal::TooLarge }));
+                } else {
+                    // Ask the runner whether these bytes are a package this app can run.
+                    let next = {
+let (offer,): (Offer,) = (Offer { sha, source, now: Some(now), from: None, bytes: bytes.into(), expected: None },);
+
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::Validate { tag, sha: offer.sha, bytes: offer.bytes.clone() });
+        Op::Installing(Installing { tag, step: Step::Validating(offer) })
+
+};
+                    drop(std::mem::replace(&mut self.op, next));
+                }
+                Handled::Yes
+            }
+            HudEvent::Fetch { address } => {
+                if self.busy() {
+                    break 'reduce Handled::No;
+                }
+                let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+                fx.push(HudEffect::Fetch { tag, address: address.clone(), max_bytes: self.setup.max_pack_bytes });
+                drop(std::mem::replace(&mut self.op, Op::Installing(Installing { tag, step: Step::Fetching { address, expected: None } })));
+                Handled::Yes
+            }
+            HudEvent::InstallOffer { sha, now } => match std::mem::replace(&mut self.op, Op::Idle) {
+                Op::Installing(Installing { step: Step::Offered { mut offer, meta }, .. }) if offer.sha == sha => {
+                    if self.catalog.snapshot().revoked(sha).is_some() {
+                        Self::notice(fx, Notice::Refused { sha, reason: Refusal::Unloadable(Unloadable::Revoked) });
+                        break 'reduce Handled::Yes;
+                    }
+                    offer.now = Some(now);
+                    // Write the pack to candidate `dir`; with no candidate left, nothing was installed.
+                    let next = 'write_pack: {
+let (offer, meta, dir,): (Offer, Meta, usize,) = (offer, meta, 0,);
+
+        // A candidate whose index is read-only cannot list the new package, so it is not a candidate.
+        let Some(dir) = (dir..self.dirs.len()).find(|d| self.dirs[*d].access == Access::Writable) else {
+            Self::notice(fx, Notice::NotWritten { sha: Some(offer.sha) });
+            break 'write_pack Op::Idle;
+        };
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::WriteFile {
+            tag,
+            at: self.loc(dir, pack_rel(offer.sha)),
+            bytes: offer.bytes.clone(),
+        });
+        Op::Installing(Installing { tag, step: Step::Writing { offer, meta, dir, what: Write::Pack } })
+
+};
+                    drop(std::mem::replace(&mut self.op, next));
+                    Handled::Yes
+                }
+                other @ (Op::Idle | Op::Listing(_) | Op::Installing(_) | Op::Removing(_)) => {
+                    drop(std::mem::replace(&mut self.op, other));
+                    Handled::No
+                }
+            },
+            HudEvent::DeclineOffer { sha } => match std::mem::replace(&mut self.op, Op::Idle) {
+                Op::Installing(Installing { step: Step::Offered { offer, .. }, .. }) if offer.sha == sha => Handled::Yes,
+                other @ (Op::Idle | Op::Listing(_) | Op::Installing(_) | Op::Removing(_)) => {
+                    drop(std::mem::replace(&mut self.op, other));
+                    Handled::No
+                }
+            },
+            HudEvent::InstallDrop { sha, now } => {
+                if self.busy() {
+                    break 'reduce Handled::No;
+                }
+                let Some((dir, name)) = self.drops.iter().find_map(|d| match &d.found {
+                    Found::Parsed { sha: s, .. } if *s == sha => Some((d.dir, d.name.clone())),
+                    Found::TooLarge | Found::Parsed { .. } => None,
+                }) else {
+                    break 'reduce Handled::No;
+                };
+                let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+                fx.push(self.read(tag, dir, format!("{DROP_DIR}/{name}")));
+                drop(std::mem::replace(&mut self.op, Op::Installing(Installing { tag, step: Step::Reading { sha, now } })));
+                Handled::Yes
+            }
+            HudEvent::Removed { id } => 'begin_removal: {
+let (id,): (String,) = (id,);
+
+        if self.busy() || id == BUILTIN_CLASSIC {
+            break 'begin_removal Handled::No;
+        }
+        if !self.dirs.iter().any(|dir| dir.index.contains_key(&id)) {
+            break 'begin_removal Handled::No;
+        }
+        let dirs: VecDeque<usize> = (0..self.dirs.len())
+            .filter(|dir| self.dirs[*dir].access == Access::ReadOnly || self.dirs[*dir].index.contains_key(&id))
+            .collect();
+        let next = 'advance_removal: {
+let (mut removing,): (Removing,) = (Removing { id, dirs, incomplete: false, flight: None },);
+
+        while let Some(dir) = removing.dirs.pop_front() {
+            if self.dirs[dir].access == Access::ReadOnly {
+                // Cannot be taken out of an index nobody may write: the package stays listed.
+                removing.incomplete = true;
+                continue;
+            }
+            let mut index = self.dirs[dir].index.clone();
+            let Some(record) = index.remove(&removing.id) else { continue };
+            let gone = vec![record.sha];
+            let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+            fx.push(HudEffect::WriteFile {
+                tag,
+                at: self.loc(dir, INDEX_FILE.to_string()),
+                bytes: index_bytes(&index),
+            });
+            removing.flight = Some(Rewrite { tag, dir, index, gone });
+            break 'advance_removal Op::Removing(removing);
+        }
+        // Whatever no candidate lists any more is forgotten, and the selection follows the package.
+        let dirs = &self.dirs;
+        self.packs.retain(|sha, _| dirs.iter().any(|d| d.index.values().any(|r| r.sha == *sha)));
+        let listed = self.winners().contains_key(removing.id.as_str());
+        if !listed && self.selected == removing.id {
+            self.selected = BUILTIN_CLASSIC.to_string();
+            fx.push(HudEffect::Selection { id: self.selected.clone() });
+        }
+        let id = removing.id;
+        Self::notice(
+            fx,
+            if removing.incomplete || listed { Notice::RemoveIncomplete { id } } else { Notice::Removed { id } },
+        );
+        Op::Idle
+
+};
+                    drop(std::mem::replace(&mut self.op, next));
+        Handled::Yes
+
+},
+            result @ (HudEvent::Scanned { .. }
+            | HudEvent::Read { .. }
+            | HudEvent::Validated { .. }
+            | HudEvent::Written { .. }
+            | HudEvent::Fetched { .. }) => {
+                let (op, handled) = match std::mem::replace(&mut self.op, Op::Idle) {
+                    Op::Idle => (Op::Idle, Handled::No),
+                    Op::Listing(listing) => 'listing_result: {
+let (mut listing, ev,): (Listing, HudEvent,) = (listing, result,);
+
+        let Some(flight) = listing.flight.take() else { break 'listing_result (Op::Listing(listing), Handled::No) };
+        let Flight { tag, job, stage } = flight;
+        let addressed = match &ev {
+            HudEvent::Scanned { tag: t, .. }
+            | HudEvent::Read { tag: t, .. }
+            | HudEvent::Validated { tag: t, .. }
+            | HudEvent::Written { tag: t, .. } => *t == tag,
+            HudEvent::Catalog(_) | HudEvent::FetchRegistry { .. } | HudEvent::CancelRegistry { .. }
+            | HudEvent::Refresh { .. } | HudEvent::Install { .. } | HudEvent::Fetch { .. }
+            | HudEvent::Fetched { .. } | HudEvent::InstallOffer { .. } | HudEvent::DeclineOffer { .. }
+            | HudEvent::InstallDrop { .. } | HudEvent::Selected { .. } | HudEvent::Removed { .. } => false,
+        };
+        if !addressed {
+            listing.flight = Some(Flight { tag, job, stage });
+            break 'listing_result (Op::Listing(listing), Handled::No);
+        }
+        match (job, stage, ev) {
+            (Job::Index(dir), Stage::Io, HudEvent::Read { result, .. }) => {
+                self.dirs[dir] = match result {
+                    Ok(bytes) => parse_index(&bytes),
+                    // Nothing there yet: an empty candidate, free to take the first install.
+                    Err(ReadError::Missing) => Dir::default(),
+                    // Unknown, not empty: list nothing from it and write nothing to it.
+                    Err(ReadError::TooLarge | ReadError::Failed) => Dir { access: Access::ReadOnly, ..Dir::default() },
+                };
+            }
+            (Job::Scan(dir), Stage::Io, HudEvent::Scanned { result, .. }) => {
+                let names = result.unwrap_or_default();
+                for name in names.into_iter().filter(|n| drop_name_ok(n)).rev() {
+                    listing.todo.push_front(Job::Drop { dir, name });
+                }
+            }
+            (Job::Pack { sha, mut dirs }, Stage::Io, HudEvent::Read { result, .. }) => match result {
+                Ok(bytes) if Sha::of(&bytes) == sha => {
+                    let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+                    fx.push(HudEffect::Validate { tag, sha, bytes: bytes.into() });
+                    listing.flight = Some(Flight { tag, job: Job::Pack { sha, dirs }, stage: Stage::Validation(sha) });
+                    break 'listing_result (Op::Listing(listing), Handled::Yes);
+                }
+                _ => {
+                    // Missing, unreadable, too large or not what its name says: try the next copy.
+                    dirs.pop_front();
+                    if !dirs.is_empty() {
+                        listing.todo.push_front(Job::Pack { sha, dirs });
+                    }
+                }
+            },
+            (Job::Pack { sha, dirs }, Stage::Validation(asked), HudEvent::Validated { sha: got, verdict, .. })
+                if asked == got =>
+            {
+                let volatile = dirs.front().is_some_and(|d| self.volatile(*d));
+                match verdict {
+                    Verdict::Loadable(meta) => {
+                        self.packs.insert(sha, Loaded { meta, loadable: Ok(()), volatile });
+                    }
+                    Verdict::Unloadable(meta, why) => {
+                        self.packs.insert(sha, Loaded { meta, loadable: Err(why), volatile });
+                    }
+                    Verdict::Invalid => {}
+                }
+            }
+            (Job::Drop { dir, name }, Stage::Io, HudEvent::Read { result, .. }) => match result {
+                Ok(bytes) => {
+                    let sha = Sha::of(&bytes);
+                    let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+                    fx.push(HudEffect::Validate { tag, sha, bytes: bytes.into() });
+                    listing.flight = Some(Flight { tag, job: Job::Drop { dir, name }, stage: Stage::Validation(sha) });
+                    break 'listing_result (Op::Listing(listing), Handled::Yes);
+                }
+                Err(ReadError::TooLarge) => self.drops.push(Dropped { dir, name, found: Found::TooLarge }),
+                Err(ReadError::Missing | ReadError::Failed) => {}
+            },
+            (Job::Drop { dir, name }, Stage::Validation(asked), HudEvent::Validated { sha: got, verdict, .. })
+                if asked == got =>
+            {
+                self.drops.push(Dropped { dir, name, found: Found::Parsed { sha: got, verdict } });
+            }
+            (job, stage, _) => {
+                listing.flight = Some(Flight { tag, job, stage });
+                break 'listing_result (Op::Listing(listing), Handled::No);
+            }
+        }
+        (('advance: {
+let (mut listing,): (Listing,) = (listing,);
+
+        while let Some(job) = listing.todo.pop_front() {
+            let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+            let effect = match &job {
+                Job::Plan => {
+                    self.reclaim(std::mem::take(&mut listing.stray), fx);
+                    for planned in self.plan_packs().into_iter().rev() {
+                        listing.todo.push_front(planned);
+                    }
+                    continue;
+                }
+                Job::Index(dir) => self.read(tag, *dir, INDEX_FILE.to_string()),
+                Job::Pack { sha, dirs } => match dirs.front() {
+                    Some(dir) => self.read(tag, *dir, pack_rel(*sha)),
+                    None => continue,
+                },
+                Job::Scan(dir) => HudEffect::ScanDir { tag, at: self.loc(*dir, DROP_DIR.to_string()) },
+                Job::Drop { dir, name } => self.read(tag, *dir, format!("{DROP_DIR}/{name}")),
+            };
+            fx.push(effect);
+            listing.flight = Some(Flight { tag, job, stage: Stage::Io });
+            break 'advance Op::Listing(listing);
+        }
+        Op::Idle
+
+}), Handled::Yes)
+
+},
+                    Op::Installing(installing) => 'installing_result: {
+let (installing, ev,): (Installing, HudEvent,) = (installing, result,);
+
+        let Installing { tag, step } = installing;
+        let addressed = match &ev {
+            HudEvent::Scanned { tag: t, .. }
+            | HudEvent::Read { tag: t, .. }
+            | HudEvent::Validated { tag: t, .. }
+            | HudEvent::Written { tag: t, .. }
+            | HudEvent::Fetched { tag: t, .. } => *t == tag,
+            HudEvent::Catalog(_) | HudEvent::FetchRegistry { .. } | HudEvent::CancelRegistry { .. }
+            | HudEvent::Refresh { .. } | HudEvent::Install { .. } | HudEvent::Fetch { .. }
+            | HudEvent::InstallOffer { .. } | HudEvent::DeclineOffer { .. }
+            | HudEvent::InstallDrop { .. } | HudEvent::Selected { .. } | HudEvent::Removed { .. } => false,
+        };
+        if !addressed {
+            break 'installing_result (Op::Installing(Installing { tag, step }), Handled::No);
+        }
+        let op = match (step, ev) {
+            (Step::Reading { sha, now }, HudEvent::Read { result, .. }) => match result {
+                Ok(bytes) if Sha::of(&bytes) == sha => {
+                    {
+let (offer,): (Offer,) = (Offer { sha, source: Source::Drop, now: Some(now), from: None, bytes: bytes.into(), expected: None },);
+
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::Validate { tag, sha: offer.sha, bytes: offer.bytes.clone() });
+        Op::Installing(Installing { tag, step: Step::Validating(offer) })
+
+}
+                }
+                _ => {
+                    Self::notice(fx, Notice::Refused { sha, reason: Refusal::Changed });
+                    Op::Idle
+                }
+            },
+            (Step::Fetching { address, expected }, HudEvent::Fetched { result, .. }) => match result {
+                Err(reason) => {
+                    Self::notice(fx, Notice::FetchFailed { reason });
+                    Op::Idle
+                }
+                Ok(bytes) => {
+                    let sha = Sha::of(&bytes);
+                    if expected.as_ref().is_some_and(|p| p.sha() != sha || p.bytes != bytes.len()) {
+                        Self::notice(fx, Notice::Refused { sha, reason: Refusal::Changed });
+                        Op::Idle
+                    } else if bytes.len() > self.setup.max_pack_bytes {
+                        Self::notice(fx, Notice::Refused { sha, reason: Refusal::TooLarge });
+                        Op::Idle
+                    } else {
+                        let source = if expected.is_some() { Source::Registry } else { Source::Address };
+                        let offer = Offer { sha, source, now: None, from: Some(address), bytes: bytes.into(), expected };
+                        {
+let (offer,): (Offer,) = (offer,);
+
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::Validate { tag, sha: offer.sha, bytes: offer.bytes.clone() });
+        Op::Installing(Installing { tag, step: Step::Validating(offer) })
+
+}
+                    }
+                }
+            },
+            (Step::Validating(offer), HudEvent::Validated { sha, verdict, .. }) if sha == offer.sha => {
+                let checked = self.judge(offer.sha, &verdict).and_then(|meta| {
+                    if offer.expected.as_ref().is_some_and(|p| p.id != meta.id || p.name != meta.name || p.version != meta.version
+                        || p.package_format != meta.package_format || p.hud_format != meta.hud_format) { Err(Refusal::Changed) } else { Ok(meta) }
+                });
+                match checked {
+                    Err(reason) => {
+                        Self::notice(fx, Notice::Refused { sha: offer.sha, reason });
+                        Op::Idle
+                    }
+                    // The viewer has confirmed already (a drop file, `Install`): write it.
+                    Ok(meta) if offer.now.is_some() => 'write_pack: {
+let (offer, meta, dir,): (Offer, Meta, usize,) = (offer, meta, 0,);
+
+        // A candidate whose index is read-only cannot list the new package, so it is not a candidate.
+        let Some(dir) = (dir..self.dirs.len()).find(|d| self.dirs[*d].access == Access::Writable) else {
+            Self::notice(fx, Notice::NotWritten { sha: Some(offer.sha) });
+            break 'write_pack Op::Idle;
+        };
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::WriteFile {
+            tag,
+            at: self.loc(dir, pack_rel(offer.sha)),
+            bytes: offer.bytes.clone(),
+        });
+        Op::Installing(Installing { tag, step: Step::Writing { offer, meta, dir, what: Write::Pack } })
+
+},
+                    // A fetch: nothing is written until the viewer has seen what it is.
+                    Ok(meta) => Op::Installing(Installing { tag, step: Step::Offered { offer, meta } }),
+                }
+            }
+            (Step::Writing { offer, meta, dir, what }, HudEvent::Written { outcome, .. }) => match (what, outcome) {
+                (Write::Pack, WriteOutcome::Done) => {
+                    // The pack is down: switch the candidate's index to it.
+                    let mut index = self.dirs[dir].index.clone();
+                    let replaced = index
+                        .insert(meta.id.clone(), Record::new(offer.sha, offer.source, offer.now.unwrap_or_default(), &meta.package_format, &meta.hud_format)
+                            .from_dev_source(offer.from.as_ref()))
+                        .map(|old| old.sha);
+                    let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+                    fx.push(HudEffect::WriteFile {
+                        tag,
+                        at: self.loc(dir, INDEX_FILE.to_string()),
+                        bytes: index_bytes(&index),
+                    });
+                    Op::Installing(Installing {
+                        tag,
+                        step: Step::Writing { offer, meta, dir, what: Write::Index { index, replaced } },
+                    })
+                }
+                (Write::Pack, WriteOutcome::Refused) => 'write_pack: {
+let (offer, meta, dir,): (Offer, Meta, usize,) = (offer, meta, dir + 1,);
+
+        // A candidate whose index is read-only cannot list the new package, so it is not a candidate.
+        let Some(dir) = (dir..self.dirs.len()).find(|d| self.dirs[*d].access == Access::Writable) else {
+            Self::notice(fx, Notice::NotWritten { sha: Some(offer.sha) });
+            break 'write_pack Op::Idle;
+        };
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::WriteFile {
+            tag,
+            at: self.loc(dir, pack_rel(offer.sha)),
+            bytes: offer.bytes.clone(),
+        });
+        Op::Installing(Installing { tag, step: Step::Writing { offer, meta, dir, what: Write::Pack } })
+
+},
+                (Write::Index { index, replaced }, WriteOutcome::Done) => {
+                    self.dirs[dir].index = index;
+                    let until_restart = self.volatile(dir);
+                    self.packs
+                        .insert(offer.sha, Loaded { meta: meta.clone(), loadable: Ok(()), volatile: until_restart });
+                    if let Some(sha) = replaced {
+                        if sha != offer.sha && !self.referenced(dir, sha) {
+                            fx.push(HudEffect::Delete { at: self.loc(dir, pack_rel(sha)) });
+                        }
+                    }
+                    Self::notice(
+                        fx,
+                        Notice::Installed { id: meta.id, version: meta.version, sha: offer.sha, until_restart },
+                    );
+                    Op::Idle
+                }
+                (Write::Index { .. }, WriteOutcome::Refused) => {
+                    // The pack is on disk but unlisted there: take it back and try the next candidate.
+                    if !self.referenced(dir, offer.sha) {
+                        fx.push(HudEffect::Delete { at: self.loc(dir, pack_rel(offer.sha)) });
+                    }
+                    'write_pack: {
+let (offer, meta, dir,): (Offer, Meta, usize,) = (offer, meta, dir + 1,);
+
+        // A candidate whose index is read-only cannot list the new package, so it is not a candidate.
+        let Some(dir) = (dir..self.dirs.len()).find(|d| self.dirs[*d].access == Access::Writable) else {
+            Self::notice(fx, Notice::NotWritten { sha: Some(offer.sha) });
+            break 'write_pack Op::Idle;
+        };
+        let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+        fx.push(HudEffect::WriteFile {
+            tag,
+            at: self.loc(dir, pack_rel(offer.sha)),
+            bytes: offer.bytes.clone(),
+        });
+        Op::Installing(Installing { tag, step: Step::Writing { offer, meta, dir, what: Write::Pack } })
+
+}
+                }
+            },
+            (step, _) => break 'installing_result (Op::Installing(Installing { tag, step }), Handled::No),
+        };
+        (op, Handled::Yes)
+
+},
+                    Op::Removing(removing) => 'removing_result: {
+let (mut removing, ev,): (Removing, HudEvent,) = (removing, result,);
+
+        let HudEvent::Written { tag, outcome } = ev else { break 'removing_result (Op::Removing(removing), Handled::No) };
+        match removing.flight.take() {
+            Some(Rewrite { tag: awaited, dir, index, gone }) if awaited == tag => {
+                match outcome {
+                    WriteOutcome::Done => {
+                        self.dirs[dir].index = index;
+                        for sha in gone.into_iter().filter(|sha| !self.referenced(dir, *sha)) {
+                            fx.push(HudEffect::Delete { at: self.loc(dir, pack_rel(sha)) });
+                        }
+                    }
+                    WriteOutcome::Refused => removing.incomplete = true,
+                }
+                (('advance_removal: {
+let (mut removing,): (Removing,) = (removing,);
+
+        while let Some(dir) = removing.dirs.pop_front() {
+            if self.dirs[dir].access == Access::ReadOnly {
+                // Cannot be taken out of an index nobody may write: the package stays listed.
+                removing.incomplete = true;
+                continue;
+            }
+            let mut index = self.dirs[dir].index.clone();
+            let Some(record) = index.remove(&removing.id) else { continue };
+            let gone = vec![record.sha];
+            let tag = {
+
+        self.tags = self.tags.wrapping_add(1);
+        Tag(self.tags)
+
+};
+            fx.push(HudEffect::WriteFile {
+                tag,
+                at: self.loc(dir, INDEX_FILE.to_string()),
+                bytes: index_bytes(&index),
+            });
+            removing.flight = Some(Rewrite { tag, dir, index, gone });
+            break 'advance_removal Op::Removing(removing);
+        }
+        // Whatever no candidate lists any more is forgotten, and the selection follows the package.
+        let dirs = &self.dirs;
+        self.packs.retain(|sha, _| dirs.iter().any(|d| d.index.values().any(|r| r.sha == *sha)));
+        let listed = self.winners().contains_key(removing.id.as_str());
+        if !listed && self.selected == removing.id {
+            self.selected = BUILTIN_CLASSIC.to_string();
+            fx.push(HudEffect::Selection { id: self.selected.clone() });
+        }
+        let id = removing.id;
+        Self::notice(
+            fx,
+            if removing.incomplete || listed { Notice::RemoveIncomplete { id } } else { Notice::Removed { id } },
+        );
+        Op::Idle
+
+}), Handled::Yes)
+            }
+            other => {
+                removing.flight = other;
+                (Op::Removing(removing), Handled::No)
+            }
+        }
+
+},
+                };
+                drop(std::mem::replace(&mut self.op, op));
+                handled
+            }
+        }
+
+};
+// The cache can land before the installed-pack listing: apply the same rule after either.
+        if self.winners().get(self.selected.as_str()).is_some_and(|w| self.catalog.snapshot().revoked(w.record.sha).is_some()) {
+            self.selected = BUILTIN_CLASSIC.into();
+            fx.push(HudEffect::Selection { id: self.selected.clone() });
+        }
+        handled
+
+}
+
     // -------- readers --------
+
+    /// The current gallery view, including dated cache status and revocation reasons.
+    pub fn catalog(&self) -> &catalog::Snapshot { self.catalog.snapshot() }
 
     /// Whether a listing, install or removal is running (installing and removing wait for the idle).
     pub fn busy(&self) -> bool {
@@ -655,7 +1439,7 @@ impl HudStore {
     /// What a playback starts with: the selection when it is listed and loadable, else the built-in.
     pub fn resolved(&self) -> &str {
         if self.selected != BUILTIN_CLASSIC
-            && self.winners().get(self.selected.as_str()).is_some_and(|w| w.loaded.loadable.is_ok())
+            && self.winners().get(self.selected.as_str()).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none())
         {
             &self.selected
         } else {
@@ -674,6 +1458,7 @@ impl HudStore {
             loadable: Ok(()),
             until_restart: false,
             selected: self.selected == BUILTIN_CLASSIC,
+            dev_source: None,
         }];
         for (id, win) in self.winners() {
             out.push(Entry {
@@ -682,9 +1467,10 @@ impl HudStore {
                 sha: Some(win.record.sha),
                 source: Some(win.record.source),
                 trust: win.record.source.trust(),
-                loadable: win.loaded.loadable,
+                loadable: if self.catalog.snapshot().revoked(win.record.sha).is_some() { Err(Unloadable::Revoked) } else { win.loaded.loadable },
                 until_restart: win.loaded.volatile,
                 selected: self.selected == id,
+                dev_source: win.record.from.clone(),
             });
         }
         out
@@ -710,7 +1496,7 @@ impl HudStore {
                 source: offer.source,
                 from: offer.from.clone(),
             }),
-            _ => None,
+            Op::Idle | Op::Listing(_) | Op::Installing(_) | Op::Removing(_) => None,
         }
     }
 
@@ -752,94 +1538,13 @@ impl HudStore {
 
     /// The one writer. The table is in the module doc; a pair it does not list answers
     /// [`Handled::No`] and changes nothing.
-    pub fn step(&mut self, ev: HudEvent, fx: &mut Vec<HudEffect>) -> Handled {
-        match ev {
-            HudEvent::Refresh { setup, selected } => {
-                // Always taken: it is how a store whose runner lost an answer recovers. Whatever it
-                // displaces wrote atomically and put the index last, so disk is consistent, and the
-                // answers the displaced work is still owed carry a stale tag.
-                self.begin_listing(setup, selected, fx);
-                Handled::Yes
-            }
-            HudEvent::Selected { id } => self.select(id, fx),
-            HudEvent::Install { bytes, source, now } => {
-                if self.busy() {
-                    return Handled::No;
-                }
-                let sha = Sha::of(&bytes);
-                if bytes.len() > self.setup.max_pack_bytes {
-                    fx.push(HudEffect::Notice(Notice::Refused { sha, reason: Refusal::TooLarge }));
-                } else {
-                    self.op = self.validate(Offer { sha, source, now: Some(now), from: None, bytes: bytes.into() }, fx);
-                }
-                Handled::Yes
-            }
-            HudEvent::Fetch { address } => {
-                if self.busy() {
-                    return Handled::No;
-                }
-                let tag = self.tag();
-                fx.push(HudEffect::Fetch { tag, address: address.clone(), max_bytes: self.setup.max_pack_bytes });
-                self.op = Op::Installing(Installing { tag, step: Step::Fetching { address } });
-                Handled::Yes
-            }
-            HudEvent::InstallOffer { sha, now } => match std::mem::replace(&mut self.op, Op::Idle) {
-                Op::Installing(Installing { step: Step::Offered { mut offer, meta }, .. }) if offer.sha == sha => {
-                    offer.now = Some(now);
-                    self.op = self.write_pack(offer, meta, 0, fx);
-                    Handled::Yes
-                }
-                other => {
-                    self.op = other;
-                    Handled::No
-                }
-            },
-            HudEvent::DeclineOffer { sha } => match std::mem::replace(&mut self.op, Op::Idle) {
-                Op::Installing(Installing { step: Step::Offered { offer, .. }, .. }) if offer.sha == sha => Handled::Yes,
-                other => {
-                    self.op = other;
-                    Handled::No
-                }
-            },
-            HudEvent::InstallDrop { sha, now } => {
-                if self.busy() {
-                    return Handled::No;
-                }
-                let Some((dir, name)) = self.drops.iter().find_map(|d| match &d.found {
-                    Found::Parsed { sha: s, .. } if *s == sha => Some((d.dir, d.name.clone())),
-                    _ => None,
-                }) else {
-                    return Handled::No;
-                };
-                let tag = self.tag();
-                fx.push(self.read(tag, dir, format!("{DROP_DIR}/{name}")));
-                self.op = Op::Installing(Installing { tag, step: Step::Reading { sha, now } });
-                Handled::Yes
-            }
-            HudEvent::Removed { id } => self.begin_removal(id, fx),
-            result @ (HudEvent::Scanned { .. }
-            | HudEvent::Read { .. }
-            | HudEvent::Validated { .. }
-            | HudEvent::Written { .. }
-            | HudEvent::Fetched { .. }) => {
-                let (op, handled) = match std::mem::replace(&mut self.op, Op::Idle) {
-                    Op::Idle => (Op::Idle, Handled::No),
-                    Op::Listing(listing) => self.listing_result(listing, result, fx),
-                    Op::Installing(installing) => self.installing_result(installing, result, fx),
-                    Op::Removing(removing) => self.removing_result(removing, result, fx),
-                };
-                self.op = op;
-                handled
-            }
-        }
-    }
+    pub fn step(&mut self, ev: HudEvent, fx: &mut Vec<HudEffect>) -> Handled { self.transition(ev, fx) }
+
+
 
     // -------- helpers --------
 
-    fn tag(&mut self) -> Tag {
-        self.tags = self.tags.wrapping_add(1);
-        Tag(self.tags)
-    }
+
 
     fn loc(&self, dir: usize, rel: String) -> Loc {
         Loc { root: self.setup.candidates.get(dir).map(|c| c.dir.clone()).unwrap_or_default(), rel }
@@ -853,16 +1558,7 @@ impl HudStore {
         self.setup.candidates.get(dir).is_some_and(|c| c.volatile)
     }
 
-    fn select(&mut self, id: String, fx: &mut Vec<HudEffect>) -> Handled {
-        let allowed = id == BUILTIN_CLASSIC
-            || self.winners().get(id.as_str()).is_some_and(|w| w.loaded.loadable.is_ok());
-        if !allowed {
-            return Handled::No;
-        }
-        self.selected = id.clone();
-        fx.push(HudEffect::Selection { id });
-        Handled::Yes
-    }
+
 
     /// The installed package of each id: across candidates the higher version wins, and on a tie the
     /// earlier candidate. An entry whose pack was not read, or whose pack declares another id, is not a
@@ -872,7 +1568,7 @@ impl HudStore {
         for dir in &self.dirs {
             for (id, record) in &dir.index {
                 let Some(loaded) = self.packs.get(&record.sha) else { continue };
-                if loaded.meta.id != *id {
+                if loaded.meta.id != *id || loaded.meta.package_format != record.package_format || loaded.meta.hud_format != record.hud_format {
                     continue;
                 }
                 let win = Winner { record, loaded };
@@ -889,6 +1585,7 @@ impl HudStore {
 
     /// Whether `verdict` for `sha` may be installed now, and the package it describes.
     fn judge(&self, sha: Sha, verdict: &Verdict) -> Result<Meta, Refusal> {
+        if self.catalog.snapshot().revoked(sha).is_some() { return Err(Refusal::Unloadable(Unloadable::Revoked)) }
         let (meta, unloadable) = match verdict {
             Verdict::Invalid => return Err(Refusal::Invalid),
             Verdict::Loadable(meta) => (meta, None),
@@ -915,7 +1612,7 @@ impl HudStore {
     /// Whether an index of candidate `dir` names the pack, in a record this build reads or one it keeps.
     fn referenced(&self, dir: usize, sha: Sha) -> bool {
         self.dirs.get(dir).is_some_and(|d| {
-            d.index.values().any(|r| r.sha == sha) || d.kept.values().any(|raw| raw_sha(raw) == Some(sha))
+            d.index.values().any(|r| r.sha == sha)
         })
     }
 
@@ -927,53 +1624,9 @@ impl HudStore {
 
     /// End the install or removal a `Refresh` displaces with its notice, and return the packs it may
     /// have left behind. It must run before the new `Setup` replaces the candidates it indexes.
-    fn displaced(&mut self, fx: &mut Vec<HudEffect>) -> Vec<(PathBuf, Sha)> {
-        let at = |store: &Self, dir: usize, sha: Sha| store.setup.candidates.get(dir).map(|c| (c.dir.clone(), sha));
-        let mut stray = Vec::new();
-        match std::mem::replace(&mut self.op, Op::Idle) {
-            Op::Idle | Op::Listing(_) => {}
-            Op::Installing(Installing { step, .. }) => {
-                let sha = match step {
-                    Step::Reading { sha, .. } => Some(sha),
-                    // A fetch that has not answered has no bytes, so no sha.
-                    Step::Fetching { .. } => None,
-                    Step::Validating(offer) | Step::Offered { offer, .. } => Some(offer.sha),
-                    Step::Writing { offer, dir, what, .. } => {
-                        // The pack is down or on its way. If the index write reached the disk the id's
-                        // old pack is the unlisted one, if not the new one is: only a re-read says.
-                        stray.extend(at(self, dir, offer.sha));
-                        if let Write::Index { replaced: Some(old), .. } = what {
-                            stray.extend(at(self, dir, old).filter(|_| old != offer.sha));
-                        }
-                        Some(offer.sha)
-                    }
-                };
-                Self::notice(fx, Notice::NotWritten { sha });
-            }
-            Op::Removing(Removing { id, flight, .. }) => {
-                if let Some(Rewrite { dir, gone, .. }) = flight {
-                    // The rewrite may have reached the disk: the packs it unlisted are the stray ones.
-                    stray.extend(gone.into_iter().filter_map(|sha| at(self, dir, sha)));
-                }
-                Self::notice(fx, Notice::RemoveIncomplete { id });
-            }
-        }
-        stray
-    }
 
-    fn begin_listing(&mut self, setup: Setup, selected: String, fx: &mut Vec<HudEffect>) {
-        let stray = self.displaced(fx);
-        let n = setup.candidates.len();
-        self.dirs = vec![Dir::default(); n];
-        self.packs.clear();
-        self.drops.clear();
-        self.selected = if selected.is_empty() { BUILTIN_CLASSIC.to_string() } else { selected };
-        self.setup = setup;
-        let mut todo: VecDeque<Job> = (0..n).map(Job::Index).collect();
-        todo.push_back(Job::Plan);
-        todo.extend((0..n).map(Job::Scan));
-        self.op = self.advance(Listing { todo, flight: None, stray }, fx);
-    }
+
+
 
     /// Delete the packs a displaced operation may have left that no index names now that every index
     /// has been read again. A candidate whose index could not be read whole is left alone: it may name
@@ -1001,327 +1654,28 @@ impl HudStore {
         by_sha.into_iter().map(|(sha, dirs)| Job::Pack { sha, dirs }).collect()
     }
 
-    /// Issue the next listing request, or finish.
-    fn advance(&mut self, mut listing: Listing, fx: &mut Vec<HudEffect>) -> Op {
-        while let Some(job) = listing.todo.pop_front() {
-            let tag = self.tag();
-            let effect = match &job {
-                Job::Plan => {
-                    self.reclaim(std::mem::take(&mut listing.stray), fx);
-                    for planned in self.plan_packs().into_iter().rev() {
-                        listing.todo.push_front(planned);
-                    }
-                    continue;
-                }
-                Job::Index(dir) => self.read(tag, *dir, INDEX_FILE.to_string()),
-                Job::Pack { sha, dirs } => match dirs.front() {
-                    Some(dir) => self.read(tag, *dir, pack_rel(*sha)),
-                    None => continue,
-                },
-                Job::Scan(dir) => HudEffect::ScanDir { tag, at: self.loc(*dir, DROP_DIR.to_string()) },
-                Job::Drop { dir, name } => self.read(tag, *dir, format!("{DROP_DIR}/{name}")),
-            };
-            fx.push(effect);
-            listing.flight = Some(Flight { tag, job, stage: Stage::Io });
-            return Op::Listing(listing);
-        }
-        Op::Idle
-    }
 
-    fn listing_result(&mut self, mut listing: Listing, ev: HudEvent, fx: &mut Vec<HudEffect>) -> (Op, Handled) {
-        let Some(flight) = listing.flight.take() else { return (Op::Listing(listing), Handled::No) };
-        let Flight { tag, job, stage } = flight;
-        let addressed = match &ev {
-            HudEvent::Scanned { tag: t, .. }
-            | HudEvent::Read { tag: t, .. }
-            | HudEvent::Validated { tag: t, .. }
-            | HudEvent::Written { tag: t, .. } => *t == tag,
-            _ => false,
-        };
-        if !addressed {
-            listing.flight = Some(Flight { tag, job, stage });
-            return (Op::Listing(listing), Handled::No);
-        }
-        match (job, stage, ev) {
-            (Job::Index(dir), Stage::Io, HudEvent::Read { result, .. }) => {
-                self.dirs[dir] = match result {
-                    Ok(bytes) => parse_index(&bytes),
-                    // Nothing there yet: an empty candidate, free to take the first install.
-                    Err(ReadError::Missing) => Dir::default(),
-                    // Unknown, not empty: list nothing from it and write nothing to it.
-                    Err(ReadError::TooLarge | ReadError::Failed) => Dir { access: Access::ReadOnly, ..Dir::default() },
-                };
-            }
-            (Job::Scan(dir), Stage::Io, HudEvent::Scanned { result, .. }) => {
-                let names = result.unwrap_or_default();
-                for name in names.into_iter().filter(|n| drop_name_ok(n)).rev() {
-                    listing.todo.push_front(Job::Drop { dir, name });
-                }
-            }
-            (Job::Pack { sha, mut dirs }, Stage::Io, HudEvent::Read { result, .. }) => match result {
-                Ok(bytes) if Sha::of(&bytes) == sha => {
-                    let tag = self.tag();
-                    fx.push(HudEffect::Validate { tag, sha, bytes: bytes.into() });
-                    listing.flight = Some(Flight { tag, job: Job::Pack { sha, dirs }, stage: Stage::Validation(sha) });
-                    return (Op::Listing(listing), Handled::Yes);
-                }
-                _ => {
-                    // Missing, unreadable, too large or not what its name says: try the next copy.
-                    dirs.pop_front();
-                    if !dirs.is_empty() {
-                        listing.todo.push_front(Job::Pack { sha, dirs });
-                    }
-                }
-            },
-            (Job::Pack { sha, dirs }, Stage::Validation(asked), HudEvent::Validated { sha: got, verdict, .. })
-                if asked == got =>
-            {
-                let volatile = dirs.front().is_some_and(|d| self.volatile(*d));
-                match verdict {
-                    Verdict::Loadable(meta) => {
-                        self.packs.insert(sha, Loaded { meta, loadable: Ok(()), volatile });
-                    }
-                    Verdict::Unloadable(meta, why) => {
-                        self.packs.insert(sha, Loaded { meta, loadable: Err(why), volatile });
-                    }
-                    Verdict::Invalid => {}
-                }
-            }
-            (Job::Drop { dir, name }, Stage::Io, HudEvent::Read { result, .. }) => match result {
-                Ok(bytes) => {
-                    let sha = Sha::of(&bytes);
-                    let tag = self.tag();
-                    fx.push(HudEffect::Validate { tag, sha, bytes: bytes.into() });
-                    listing.flight = Some(Flight { tag, job: Job::Drop { dir, name }, stage: Stage::Validation(sha) });
-                    return (Op::Listing(listing), Handled::Yes);
-                }
-                Err(ReadError::TooLarge) => self.drops.push(Dropped { dir, name, found: Found::TooLarge }),
-                Err(ReadError::Missing | ReadError::Failed) => {}
-            },
-            (Job::Drop { dir, name }, Stage::Validation(asked), HudEvent::Validated { sha: got, verdict, .. })
-                if asked == got =>
-            {
-                self.drops.push(Dropped { dir, name, found: Found::Parsed { sha: got, verdict } });
-            }
-            (job, stage, _) => {
-                listing.flight = Some(Flight { tag, job, stage });
-                return (Op::Listing(listing), Handled::No);
-            }
-        }
-        (self.advance(listing, fx), Handled::Yes)
-    }
+
+
+
 
     // -------- install --------
 
-    /// Ask the runner whether these bytes are a package this app can run.
-    fn validate(&mut self, offer: Offer, fx: &mut Vec<HudEffect>) -> Op {
-        let tag = self.tag();
-        fx.push(HudEffect::Validate { tag, sha: offer.sha, bytes: offer.bytes.clone() });
-        Op::Installing(Installing { tag, step: Step::Validating(offer) })
-    }
 
-    fn installing_result(&mut self, installing: Installing, ev: HudEvent, fx: &mut Vec<HudEffect>) -> (Op, Handled) {
-        let Installing { tag, step } = installing;
-        let addressed = match &ev {
-            HudEvent::Scanned { tag: t, .. }
-            | HudEvent::Read { tag: t, .. }
-            | HudEvent::Validated { tag: t, .. }
-            | HudEvent::Written { tag: t, .. }
-            | HudEvent::Fetched { tag: t, .. } => *t == tag,
-            _ => false,
-        };
-        if !addressed {
-            return (Op::Installing(Installing { tag, step }), Handled::No);
-        }
-        let op = match (step, ev) {
-            (Step::Reading { sha, now }, HudEvent::Read { result, .. }) => match result {
-                Ok(bytes) if Sha::of(&bytes) == sha => {
-                    self.validate(Offer { sha, source: Source::Drop, now: Some(now), from: None, bytes: bytes.into() }, fx)
-                }
-                _ => {
-                    Self::notice(fx, Notice::Refused { sha, reason: Refusal::Changed });
-                    Op::Idle
-                }
-            },
-            (Step::Fetching { address }, HudEvent::Fetched { result, .. }) => match result {
-                Err(reason) => {
-                    Self::notice(fx, Notice::FetchFailed { reason });
-                    Op::Idle
-                }
-                Ok(bytes) => {
-                    let sha = Sha::of(&bytes);
-                    if bytes.len() > self.setup.max_pack_bytes {
-                        Self::notice(fx, Notice::Refused { sha, reason: Refusal::TooLarge });
-                        Op::Idle
-                    } else {
-                        let offer = Offer { sha, source: Source::Address, now: None, from: Some(address), bytes: bytes.into() };
-                        self.validate(offer, fx)
-                    }
-                }
-            },
-            (Step::Validating(offer), HudEvent::Validated { sha, verdict, .. }) if sha == offer.sha => {
-                match self.judge(offer.sha, &verdict) {
-                    Err(reason) => {
-                        Self::notice(fx, Notice::Refused { sha: offer.sha, reason });
-                        Op::Idle
-                    }
-                    // The viewer has confirmed already (a drop file, `Install`): write it.
-                    Ok(meta) if offer.now.is_some() => self.write_pack(offer, meta, 0, fx),
-                    // A fetch: nothing is written until the viewer has seen what it is.
-                    Ok(meta) => Op::Installing(Installing { tag, step: Step::Offered { offer, meta } }),
-                }
-            }
-            (Step::Writing { offer, meta, dir, what }, HudEvent::Written { outcome, .. }) => match (what, outcome) {
-                (Write::Pack, WriteOutcome::Done) => {
-                    // The pack is down: switch the candidate's index to it.
-                    let mut index = self.dirs[dir].index.clone();
-                    let replaced = index
-                        .insert(meta.id.clone(), Record::new(offer.sha, offer.source, offer.now.unwrap_or_default()))
-                        .map(|old| old.sha);
-                    let tag = self.tag();
-                    fx.push(HudEffect::WriteFile {
-                        tag,
-                        at: self.loc(dir, INDEX_FILE.to_string()),
-                        bytes: index_bytes(&index, &self.dirs[dir].kept),
-                    });
-                    Op::Installing(Installing {
-                        tag,
-                        step: Step::Writing { offer, meta, dir, what: Write::Index { index, replaced } },
-                    })
-                }
-                (Write::Pack, WriteOutcome::Refused) => self.write_pack(offer, meta, dir + 1, fx),
-                (Write::Index { index, replaced }, WriteOutcome::Done) => {
-                    self.dirs[dir].index = index;
-                    // A record of this id that only the kept entries held is replaced by the one just
-                    // written (`index_bytes` left it out): forget it, or a removal would write it back.
-                    let unreadable = self.dirs[dir].kept.remove(&meta.id);
-                    let until_restart = self.volatile(dir);
-                    self.packs
-                        .insert(offer.sha, Loaded { meta: meta.clone(), loadable: Ok(()), volatile: until_restart });
-                    let mut old = Vec::new();
-                    for sha in replaced.into_iter().chain(unreadable.as_ref().and_then(raw_sha)) {
-                        if sha != offer.sha && !old.contains(&sha) && !self.referenced(dir, sha) {
-                            old.push(sha);
-                            fx.push(HudEffect::Delete { at: self.loc(dir, pack_rel(sha)) });
-                        }
-                    }
-                    if unreadable.is_some() {
-                        Self::notice(fx, Notice::ReplacedUnreadable { id: meta.id.clone() });
-                    }
-                    Self::notice(
-                        fx,
-                        Notice::Installed { id: meta.id, version: meta.version, sha: offer.sha, until_restart },
-                    );
-                    Op::Idle
-                }
-                (Write::Index { .. }, WriteOutcome::Refused) => {
-                    // The pack is on disk but unlisted there: take it back and try the next candidate.
-                    if !self.referenced(dir, offer.sha) {
-                        fx.push(HudEffect::Delete { at: self.loc(dir, pack_rel(offer.sha)) });
-                    }
-                    self.write_pack(offer, meta, dir + 1, fx)
-                }
-            },
-            (step, _) => return (Op::Installing(Installing { tag, step }), Handled::No),
-        };
-        (op, Handled::Yes)
-    }
 
-    /// Write the pack to candidate `dir`; with no candidate left, nothing was installed.
-    fn write_pack(&mut self, offer: Offer, meta: Meta, dir: usize, fx: &mut Vec<HudEffect>) -> Op {
-        // A candidate whose index is read-only cannot list the new package, so it is not a candidate.
-        let Some(dir) = (dir..self.dirs.len()).find(|d| self.dirs[*d].access == Access::Writable) else {
-            Self::notice(fx, Notice::NotWritten { sha: Some(offer.sha) });
-            return Op::Idle;
-        };
-        let tag = self.tag();
-        fx.push(HudEffect::WriteFile {
-            tag,
-            at: self.loc(dir, pack_rel(offer.sha)),
-            bytes: offer.bytes.clone(),
-        });
-        Op::Installing(Installing { tag, step: Step::Writing { offer, meta, dir, what: Write::Pack } })
-    }
+
+
+
+
+
 
     // -------- removal --------
 
-    fn begin_removal(&mut self, id: String, fx: &mut Vec<HudEffect>) -> Handled {
-        if self.busy() || id == BUILTIN_CLASSIC {
-            return Handled::No;
-        }
-        let dirs: VecDeque<usize> = (0..self.dirs.len())
-            .filter(|d| self.dirs[*d].index.contains_key(&id) || self.dirs[*d].kept.contains_key(&id))
-            .collect();
-        if dirs.is_empty() {
-            return Handled::No;
-        }
-        self.op = self.advance_removal(Removing { id, dirs, incomplete: false, flight: None }, fx);
-        Handled::Yes
-    }
 
-    fn advance_removal(&mut self, mut removing: Removing, fx: &mut Vec<HudEffect>) -> Op {
-        while let Some(dir) = removing.dirs.pop_front() {
-            if self.dirs[dir].access == Access::ReadOnly {
-                // Cannot be taken out of an index nobody may write: the package stays listed.
-                removing.incomplete = true;
-                continue;
-            }
-            // The record of the id in this candidate, whether this build reads it or only keeps it.
-            let mut index = self.dirs[dir].index.clone();
-            let mut kept = self.dirs[dir].kept.clone();
-            let mut gone: Vec<Sha> = index.remove(&removing.id).map(|r| r.sha).into_iter().collect();
-            let unreadable = kept.remove(&removing.id);
-            gone.extend(unreadable.as_ref().and_then(raw_sha).filter(|sha| !gone.contains(sha)));
-            if gone.is_empty() && unreadable.is_none() {
-                continue;
-            }
-            let tag = self.tag();
-            fx.push(HudEffect::WriteFile {
-                tag,
-                at: self.loc(dir, INDEX_FILE.to_string()),
-                bytes: index_bytes(&index, &kept),
-            });
-            removing.flight = Some(Rewrite { tag, dir, index, kept, gone });
-            return Op::Removing(removing);
-        }
-        // Whatever no candidate lists any more is forgotten, and the selection follows the package.
-        let dirs = &self.dirs;
-        self.packs.retain(|sha, _| dirs.iter().any(|d| d.index.values().any(|r| r.sha == *sha)));
-        let listed = self.winners().contains_key(removing.id.as_str());
-        if !listed && self.selected == removing.id {
-            self.selected = BUILTIN_CLASSIC.to_string();
-            fx.push(HudEffect::Selection { id: self.selected.clone() });
-        }
-        let id = removing.id;
-        Self::notice(
-            fx,
-            if removing.incomplete || listed { Notice::RemoveIncomplete { id } } else { Notice::Removed { id } },
-        );
-        Op::Idle
-    }
 
-    fn removing_result(&mut self, mut removing: Removing, ev: HudEvent, fx: &mut Vec<HudEffect>) -> (Op, Handled) {
-        let HudEvent::Written { tag, outcome } = ev else { return (Op::Removing(removing), Handled::No) };
-        match removing.flight.take() {
-            Some(Rewrite { tag: awaited, dir, index, kept, gone }) if awaited == tag => {
-                match outcome {
-                    WriteOutcome::Done => {
-                        self.dirs[dir].index = index;
-                        self.dirs[dir].kept = kept;
-                        for sha in gone.into_iter().filter(|sha| !self.referenced(dir, *sha)) {
-                            fx.push(HudEffect::Delete { at: self.loc(dir, pack_rel(sha)) });
-                        }
-                    }
-                    WriteOutcome::Refused => removing.incomplete = true,
-                }
-                (self.advance_removal(removing, fx), Handled::Yes)
-            }
-            other => {
-                removing.flight = other;
-                (Op::Removing(removing), Handled::No)
-            }
-        }
-    }
+
+
+
 }
 
 /// The installed package of one id, as the list shows it.
@@ -1347,83 +1701,105 @@ fn drop_name_ok(name: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IndexFile {
-    #[serde(default)]
     v: u64,
-    #[serde(default)]
-    packs: BTreeMap<String, Value>,
+    #[serde(deserialize_with = "index_records")]
+    packs: BTreeMap<String, IndexRecord>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IndexRecord {
     sha: String,
     source: Source,
     at: u64,
-    /// What a later build added to the entry; [`Record::extra`].
-    #[serde(flatten)]
-    extra: Map<String, Value>,
+    package_format: String,
+    hud_format: String,
+    /// Absent unless the package came from a development source (PR15), so an index without one is the
+    /// bytes it always was.
+    #[serde(default)]
+    from: Option<String>,
 }
 
-/// The sha an entry of `installed.json` names, read off the raw JSON: it works for a record this build
-/// cannot otherwise read (an unknown source) too, so the pack that record names is not deleted from
-/// under it.
-fn raw_sha(raw: &Value) -> Option<Sha> {
-    raw.get("sha").and_then(Value::as_str).and_then(Sha::parse)
+/// Require JSON objects at both struct boundaries. Serde's struct decoder also accepts sequences,
+/// which have no field names and are outside the installed-index contract.
+struct JsonObject<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = T;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Object(std::marker::PhantomData)).map(Self)
+    }
 }
 
-/// The entries of an `installed.json`, leniently. One bad record (an unknown source, a sha that is not
-/// 64 lowercase hex digits, a missing field) costs only itself: it is not listed, and it is kept to be
-/// written back unchanged. A record that parses keeps any field beyond `sha`, `source` and `at`
-/// ([`Record::extra`]). A claim on `builtin:classic` is dropped outright. A file that is not JSON,
-/// or that a newer layout wrote (`v` above [`INDEX_FORMAT`]), lists what parses and is read-only.
+/// Serde's derived structs reject repeated fields. The id-keyed map needs the same rule.
+fn index_records<'de, D>(deserializer: D) -> Result<BTreeMap<String, IndexRecord>, D::Error>
+where D: serde::Deserializer<'de> {
+    struct Records;
+    impl<'de> serde::de::Visitor<'de> for Records {
+        type Value = BTreeMap<String, IndexRecord>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique HUD ids")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where A: serde::de::MapAccess<'de> {
+            let mut records = BTreeMap::new();
+            while let Some((id, JsonObject(record))) = map.next_entry::<String, JsonObject<IndexRecord>>()? {
+                if records.insert(id, record).is_some() {
+                    return Err(serde::de::Error::custom("duplicate HUD id"));
+                }
+            }
+            Ok(records)
+        }
+    }
+    deserializer.deserialize_map(Records)
+}
+
+/// An invalid or unsupported index is read-only in its entirety. Its evidence and every possible
+/// referenced blob stay on disk. A current record binds the archive digest and both format axes.
 fn parse_index(bytes: &[u8]) -> Dir {
-    // An object, not just anything serde would fill a struct from (an empty array reads as all defaults).
-    let file = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .filter(Value::is_object)
-        .and_then(|doc| serde_json::from_value::<IndexFile>(doc).ok());
-    let Some(file) = file else { return Dir { access: Access::ReadOnly, ..Dir::default() } };
-    let mut dir = Dir { access: if file.v > INDEX_FORMAT { Access::ReadOnly } else { Access::Writable }, ..Dir::default() };
-    for (id, value) in file.packs {
-        if id == BUILTIN_CLASSIC {
-            continue;
+    let readonly = || Dir { access: Access::ReadOnly, ..Dir::default() };
+    let Ok(JsonObject(file)) = serde_json::from_slice::<JsonObject<IndexFile>>(bytes) else { return readonly() };
+    let file: IndexFile = file;
+    if file.v != INDEX_FORMAT { return readonly(); }
+    let mut index = Index::new();
+    for (id, record) in file.packs {
+        if id == BUILTIN_CLASSIC || !valid_package_id(&id) || record.package_format != "1.0" || record.hud_format != "1.0" {
+            return readonly();
         }
-        let record = serde_json::from_value::<IndexRecord>(value.clone())
-            .ok()
-            .and_then(|r| Some(Record { extra: r.extra, ..Record::new(Sha::parse(&r.sha)?, r.source, r.at) }));
-        match (record, value) {
-            (Some(record), _) => {
-                dir.index.insert(id, record);
-            }
-            (None, Value::Object(raw)) => {
-                dir.kept.insert(id, Value::Object(raw));
-            }
-            (None, _) => {}
-        }
+        let Some(sha) = Sha::parse(&record.sha) else { return readonly() };
+        // Fail closed: an address that does not parse as a development one, or that sits on a record another
+        // source wrote, is no address (the package is still listed and the index still writable).
+        let from = record.from.as_deref().and_then(|text| address::parse(text).ok());
+        index.insert(id, Record::new(sha, record.source, record.at, &record.package_format, &record.hud_format)
+            .from_dev_source(from.as_ref()));
     }
-    dir
+    Dir { index, access: Access::Writable }
 }
 
-/// An `installed.json` holding `index` and, unchanged, the `kept` entries no record of `index`
-/// replaces; keys in order so the bytes are the same for the same state.
-fn index_bytes(index: &Index, kept: &Map<String, Value>) -> Arc<[u8]> {
+/// Deterministic current-contract index bytes, published only after its archive is durable.
+fn index_bytes(index: &Index) -> Arc<[u8]> {
     let mut packs = Map::new();
-    for (id, raw) in kept {
-        if !index.contains_key(id) {
-            packs.insert(id.clone(), raw.clone());
-        }
-    }
     for (id, record) in index {
-        let mut entry = record.extra.clone();
-        entry.insert("sha".to_string(), Value::String(record.sha.hex()));
-        entry.insert("source".to_string(), Value::String(record.source.as_str().to_string()));
-        entry.insert("at".to_string(), Value::from(record.at));
-        packs.insert(id.clone(), Value::Object(entry));
+        let mut entry = serde_json::json!({
+            "sha": record.sha.hex(), "source": record.source.as_str(), "at": record.at,
+            "package_format": record.package_format, "hud_format": record.hud_format
+        });
+        if let (Some(from), Some(object)) = (&record.from, entry.as_object_mut()) {
+            object.insert("from".to_owned(), from.url().into());
+        }
+        packs.insert(id.clone(), entry);
     }
-    let mut doc = Map::new();
-    doc.insert("v".to_string(), Value::from(INDEX_FORMAT));
-    doc.insert("packs".to_string(), Value::Object(packs));
-    Value::Object(doc).to_string().into_bytes().into()
+    serde_json::json!({"v": INDEX_FORMAT, "packs": packs}).to_string().into_bytes().into()
 }
 
 #[cfg(test)]

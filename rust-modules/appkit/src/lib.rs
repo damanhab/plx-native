@@ -31,10 +31,14 @@ pub mod more_menu; // the player's `…` overflow popover (holds the Stats for n
 pub mod player_hud;
 pub mod scrub_preview; // the still above the knob while scrubbing, from the part's BIF index
 pub mod knob_spring; // the knob's spring to the playhead when a scrub is cancelled
+pub mod skip_policy;
 pub mod skip_pill; // the Skip Intro / Skip Credits pill — a `ControlSlot` occupant of the player HUD's control row
 pub mod source_list; // the Sources ROW MODEL, shared by the Library panel and that route
 pub mod timing_capsule; // the on-video Subtitle Timing capsule (plan `subtitle-menu-capsule` §4)
+pub mod preplay_tracks; // Audio & Subtitles before playback (#1532): rows, picks, commit
 pub mod track_menu;
+pub mod track_rows; // the one place an item's tracks become menu rows: the player's Tracks menu and Detail's Audio & Subtitles pages
+pub mod watch_party;
 pub mod watchlist_disc; // the Watchlist bookmark disc's faces, glyphs and flip (Detail's hero and Home's)
 pub mod up_next; // end-of-episode Up Next card + auto-advance countdown
 pub mod version_list; // the Play Version rows, shared by the item menu and the Detail hero's panel

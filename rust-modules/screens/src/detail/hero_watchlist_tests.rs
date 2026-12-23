@@ -15,7 +15,7 @@ fn sets() -> Vec<HeroSet> {
                 for trailer in [false, true] {
                     for alt in [false, true] {
                         for go_show in [false, true] {
-                            v.push(HeroSet { watchlist: true, go_show, version, restart, trailer, alt, mark });
+                            v.push(HeroSet { delete: false, play_trailer: false, watchlist: true, go_show, version, tracks: false, restart, trailer, alt, mark });
                         }
                     }
                 }
@@ -34,13 +34,15 @@ fn the_disc_is_second_after_play_in_every_row() {
         assert_eq!(v[1], HeroCtl::Watchlist, "{s:?}");
         assert_eq!(v[..n].iter().filter(|c| **c == HeroCtl::Watchlist).count(), 1, "{s:?}");
         let rest: Vec<_> = v[2..n].to_vec();
-        let mut want = Vec::new();
-        if s.go_show { want.push(HeroCtl::GoToShow); }
-        if s.restart { want.push(HeroCtl::Restart); }
+        let mut acts = vec![HeroCtl::Watchlist, if s.mark == PosterMark::Watched { HeroCtl::MarkUnwatched } else { HeroCtl::MarkWatched }];
+        if s.go_show { acts.push(HeroCtl::GoToShow); }
+        if s.restart { acts.push(HeroCtl::Restart); }
+        if s.version { acts.push(HeroCtl::Version); }
+        let (round, moved) = if acts.len() <= 3 { (acts.clone(), vec![]) } else { (acts[..2].to_vec(), acts[2..].to_vec()) };
+        let mut want: Vec<_> = round[1..].to_vec();
         if s.trailer { want.push(HeroCtl::Trailer); }
+        if !moved.is_empty() { want.push(HeroCtl::More); }
         if s.alt { want.push(HeroCtl::Alt); }
-        want.push(if s.mark == PosterMark::Watched { HeroCtl::MarkUnwatched } else { HeroCtl::MarkWatched });
-        if s.version { want.push(HeroCtl::Version); }
         assert_eq!(rest, want, "{s:?}");
         assert!(n <= MAX_CTLS);
     }
@@ -50,20 +52,21 @@ fn the_disc_is_second_after_play_in_every_row() {
 /// membership flip because it is one elem for both faces.
 #[test]
 fn focus_walks_play_then_disc_then_the_rest() {
-    let s = HeroSet { watchlist: true, go_show: false, version: false, restart: true, trailer: false, alt: false, mark: PosterMark::None };
+    let s = HeroSet { delete: false, play_trailer: false, watchlist: true, go_show: false, version: false, tracks: false, restart: true, trailer: false, alt: false, mark: PosterMark::None };
     assert_eq!(ctl_at(s, 0), Some(HeroCtl::Play));
     assert_eq!(ctl_at(s, 1), Some(HeroCtl::Watchlist));
-    assert_eq!(ctl_at(s, 2), Some(HeroCtl::Restart));
+    assert_eq!(ctl_at(s, 2), Some(HeroCtl::MarkWatched));
+    assert_eq!(ctl_at(s, 3), Some(HeroCtl::Restart));
     assert_eq!(index_of(s, HeroCtl::Watchlist), Some(1));
-    assert_eq!(index_of(s, HeroCtl::Restart), Some(2));
-    assert_eq!(watch_index(s), Some(3));
+    assert_eq!(index_of(s, HeroCtl::Restart), Some(3));
+    assert_eq!(watch_index(s), Some(2));
 }
 
 #[test]
 fn the_elem_id_is_fresh_in_the_hero_range_and_round_trips() {
     let all = [
         ELEM_PLAY, ELEM_RESTART, ELEM_ALT, ELEM_MARK_WATCHED, ELEM_MARK_UNWATCHED, ELEM_TRAILER,
-        ELEM_WATCHLIST, ELEM_GO_TO_SHOW, ELEM_VERSION,
+        ELEM_WATCHLIST, ELEM_GO_TO_SHOW, ELEM_VERSION, ELEM_MORE,
     ];
     let mut seen = std::collections::BTreeSet::new();
     for e in all {
@@ -79,11 +82,11 @@ fn the_elem_id_is_fresh_in_the_hero_range_and_round_trips() {
 #[test]
 fn full_trailer_mode_drops_the_disc_from_the_focus_extent() {
     for s in sets() {
-        let (v, n) = visible_ctls(s, true);
+        let (v, n) = visible_ctls(s, Stops::trailer(true));
         assert_eq!((v[0], n), (HeroCtl::Play, 1), "{s:?}");
-        assert!(!focusable(HeroCtl::Watchlist, true));
-        assert!(focusable(HeroCtl::Watchlist, false));
-        assert_eq!(visible_ctls(s, false).1, hero_ctls(s).1);
+        assert!(!focusable(HeroCtl::Watchlist, Stops::trailer(true)));
+        assert!(focusable(HeroCtl::Watchlist, Stops::trailer(false)));
+        assert_eq!(visible_ctls(s, Stops::trailer(false)).1, hero_ctls(s).1);
     }
 }
 
@@ -93,14 +96,15 @@ fn the_disc_has_no_label_and_never_widens() {
     for named in [false, true] {
         assert!(disc_verb(HeroCtl::Watchlist, named).is_none());
     }
-    let s = HeroSet { watchlist: true, go_show: false, version: false, restart: true, trailer: true, alt: true, mark: PosterMark::None };
-    let widths = HeroWidths { pill: 236.0, alt: 300.0, disc: [CD + 90.0, CD + 60.0, CD + 120.0, CD + 70.0, CD + 80.0] };
+    let s = HeroSet { delete: false, play_trailer: false, go_show: false, watchlist: true, version: false, tracks: false, restart: true, trailer: true, alt: true, mark: PosterMark::None };
+    let widths = HeroWidths { pill: 236.0, alt: 150.0, disc: [CD + 90.0, CD + 60.0, CD + 120.0, CD + 70.0, CD + 80.0, CD + 90.0] };
     let r = hero_btn_rect_at(s, 1, 0.0, widths);
     assert_eq!((r.w, r.h), (CD, CD));
     let play = hero_btn_rect_at(s, 0, 0.0, widths);
-    assert_eq!(r.x, play.x + play.w + CGAP, "the disc sits one gap after Play");
-    let next = hero_btn_rect_at(s, 2, 0.0, widths);
-    assert_eq!(next.x, r.x + r.w + CGAP);
+    let play = play.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE);
+    assert!((r.x - (play.x + play.w) - CGAP).abs() < 0.001, "focus keeps one clear gap after Play");
+    let next = hero_btn_rect_at(s, 2, 0.0, widths).scaled(plx_ui::widgets::CTRL_FOCUS_SCALE);
+    assert!((next.x - (r.x + r.w) - CGAP).abs() < 0.001);
 }
 
 /// Membership x press: Add from Off and Unknown, Remove from On; no usable guid, no press.
@@ -127,6 +131,6 @@ fn an_item_without_a_watchlist_guid_has_no_disc() {
         assert!(!v[..n].contains(&HeroCtl::Watchlist), "{s:?}");
         assert_eq!(v[0], HeroCtl::Play);
         assert_eq!(index_of(s, HeroCtl::Watchlist), None);
-        assert!(!visible_ctls(s, false).0[..visible_ctls(s, false).1].contains(&HeroCtl::Watchlist));
+        assert!(!visible_ctls(s, Stops::trailer(false)).0[..visible_ctls(s, Stops::trailer(false)).1].contains(&HeroCtl::Watchlist));
     }
 }

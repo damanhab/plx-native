@@ -7,7 +7,7 @@
 //! four decimal octets parsed by hand into a `sockaddr_in`, which made a hostname and every IPv6
 //! server not "degraded" but impossible — the shape of the gap LG's checklist #43 CASE2 asks about.
 //! What is still missing here is TLS: this arm stays cleartext. [`crate::http`] sends an `https://`
-//! control-plane origin through [`crate::net`], while MEDIA bytes use [`crate::curlio`], a
+//! control-plane origin through [`crate::net`], while MEDIA bytes use [`crate::range_io`], a
 //! libcurl-multi pull source under the same `ff.rs` AVIO that this module serves for `http`.
 //!
 //! Failures the legacy `0`/`-1` return cannot carry are reported to the event log instead: a
@@ -73,6 +73,9 @@ pub struct HttpStream {
     /// bytes that forced a redial. Zeroed default is "empty so far", which `http_stream_boxed`
     /// already writes.
     trailer_line_has_content: c_int,
+    /// 1 once chunk framing has been rejected as malformed. Latched until the next `http_open`
+    /// resets per-request fields so subsequent reads/drains cannot parse leftover buffered bytes.
+    framing_failed: c_int,
     peer_port: c_int,
     peer_host_len: c_int,
     peer_host: [u8; 256],
@@ -163,6 +166,7 @@ impl HttpStream {
         self.keep_alive = 0;
         self.body_done = 0;
         self.trailer_line_has_content = 0;
+        self.framing_failed = 0;
         self.location_len = 0;
     }
 }
@@ -512,6 +516,21 @@ unsafe fn hs_getb(
     }
 }
 
+/// Maximum hex digits accepted in one HTTP/1.1 chunk-size line (`0x000f_ffff_ffff_ffff`, ~4 PiB).
+/// Bounds the accumulator against `i64` overflow and malformed/oversized chunk-size headers.
+const MAX_CHUNK_HEX_DIGITS: usize = 13;
+
+/// Reject malformed chunk framing: discard any buffered unread bytes, latch the failure until the
+/// next `http_open`, disable keep-alive, and close the socket so later reads/drains cannot parse
+/// leftover framing as another chunk size or body payload.
+unsafe fn fail_chunk_framing(hs: &mut HttpStream) {
+    hs.framing_failed = 1;
+    hs.bpos = hs.blen;
+    hs.chunk_left = 0;
+    hs.keep_alive = 0;
+    close_owned(hs);
+}
+
 /// next chunk-size line (skips trailing CRLF + extensions). Some(0)=last chunk.
 unsafe fn hs_next_chunk(
     hs: &mut HttpStream,
@@ -529,7 +548,7 @@ unsafe fn hs_next_chunk(
         }
     }
     let mut sz: i64 = 0;
-    let mut any = false;
+    let mut digits: usize = 0;
     loop {
         let d = match b {
             b'0'..=b'9' => (b - b'0') as i64,
@@ -537,11 +556,19 @@ unsafe fn hs_next_chunk(
             b'A'..=b'F' => (b - b'A' + 10) as i64,
             _ => break,
         };
-        sz = sz * 16 + d;
-        any = true;
+        digits += 1;
+        if digits > MAX_CHUNK_HEX_DIGITS {
+            fail_chunk_framing(hs);
+            return Err(-1);
+        }
+        let Some(next_sz) = sz.checked_mul(16).and_then(|v| v.checked_add(d)) else {
+            fail_chunk_framing(hs);
+            return Err(-1);
+        };
+        sz = next_sz;
         match hs_getb(hs, deadline, pacer)? {
             Some(x) => b = x,
-            None => return Ok(if any { Some(sz) } else { None }),
+            None => return Ok(if digits > 0 { Some(sz) } else { None }),
         }
     }
     while b != b'\n' {
@@ -550,7 +577,7 @@ unsafe fn hs_next_chunk(
             None => break,
         }
     }
-    Ok(if any { Some(sz) } else { None })
+    Ok(if digits > 0 { Some(sz) } else { None })
 }
 
 /// After the last-chunk size line, consume trailer fields and the terminating CRLF so the next
@@ -1137,6 +1164,100 @@ pub fn http_open(
     ))
 }
 
+/// Open a plaintext HTTP request with an explicit request body (`Content-Length` is written
+/// from `body.len()`; caller headers must not include `Content-Length` or `Transfer-Encoding`).
+pub fn http_open_with_body(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    body: &[u8],
+) -> c_int {
+    legacy_open_result(http_open_with_timeouts_and_body(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        CONNECT_TIMEOUT_MS,
+        MEDIA_RECV_TIMEOUT_MS,
+        MEDIA_SEND_TIMEOUT_MS,
+        None,
+        false,
+        &mut NoCheckpoint,
+        Some(body),
+    ))
+}
+
+struct CancelCheckpoint<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Checkpoint for CancelCheckpoint<'_> {
+    fn check(&mut self) -> Flow {
+        if self.0.load(Ordering::Acquire) {
+            Flow::Stop
+        } else {
+            Flow::Continue {
+                next_check: Some(Instant::now() + STREAM_CHECK_SLICE),
+            }
+        }
+    }
+}
+
+/// [`http_open_with_body`] that polls `checkpoint` before dialling and during the request/header
+/// transfer, aborting promptly when it returns `Flow::Stop`.
+#[allow(clippy::too_many_arguments)]
+pub fn http_open_with_body_checkpoint(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    checkpoint: &mut dyn Checkpoint,
+    body: &[u8],
+) -> c_int {
+    if matches!(checkpoint.check(), Flow::Stop) {
+        if !hs.is_null() {
+            unsafe { close_owned(&*hs) };
+        }
+        return -1;
+    }
+    legacy_open_result(http_open_with_timeouts_and_body(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        CONNECT_TIMEOUT_MS,
+        MEDIA_RECV_TIMEOUT_MS,
+        MEDIA_SEND_TIMEOUT_MS,
+        None,
+        false,
+        checkpoint,
+        Some(body),
+    ))
+}
+
+/// [`http_open_with_body`] that aborts promptly when `cancel` becomes true.
+#[allow(clippy::too_many_arguments)]
+pub fn http_open_with_body_cancellable(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    body: &[u8],
+) -> c_int {
+    let mut gate = CancelCheckpoint(cancel);
+    http_open_with_body_checkpoint(hs, host, port, path, extra, method, &mut gate, body)
+}
+
 /// [`http_open`] with the whole-chain connect and stalled-I/O ceiling selected by the caller.
 /// Candidate discovery is the one caller that knows whether a connection is local or remote; the
 /// ordinary request path keeps [`CONNECT_TIMEOUT_MS`] and never infers a tier from an address.
@@ -1236,6 +1357,7 @@ const STREAM_CHECK_SLICE: std::time::Duration = std::time::Duration::from_millis
 /// has arrived for `idle`, and remembers which, because [`Flow::Stop`] carries no reason.
 struct CancelIdle<'a> {
     cancel: &'a std::sync::atomic::AtomicBool,
+    still_valid: Option<&'a (dyn Fn() -> bool + Sync)>,
     idle: std::time::Duration,
     /// The last moment a body byte was delivered, or the stream's start.
     last: Instant,
@@ -1246,6 +1368,10 @@ impl Checkpoint for CancelIdle<'_> {
     fn check(&mut self) -> Flow {
         if self.cancel.load(Ordering::Acquire) {
             self.why = Some(crate::net::StreamEnd::Cancelled);
+            return Flow::Stop;
+        }
+        if self.still_valid.is_some_and(|f| !f()) {
+            self.why = Some(crate::net::StreamEnd::Refused);
             return Flow::Stop;
         }
         let now = Instant::now();
@@ -1276,6 +1402,44 @@ pub fn http_stream_plain(
     cancel: &std::sync::atomic::AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> crate::net::StreamEnd {
+    http_stream_plain_impl(host, port, path, headers, idle, cancel, None, on_bytes)
+}
+
+/// [`http_stream_plain`] that also checks `still_valid()` before dialling and at checkpoints,
+/// returning [`crate::net::StreamEnd::Refused`] when it flips `false`.
+pub fn http_stream_plain_guarded(
+    host: &str,
+    port: c_int,
+    path: &str,
+    headers: &[String],
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> crate::net::StreamEnd {
+    http_stream_plain_impl(
+        host,
+        port,
+        path,
+        headers,
+        idle,
+        cancel,
+        Some(still_valid),
+        on_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_stream_plain_impl(
+    host: &str,
+    port: c_int,
+    path: &str,
+    headers: &[String],
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> crate::net::StreamEnd {
     use crate::net::{RequestError, StreamEnd};
     let transport = || StreamEnd::Transport(RequestError::Transport.into());
     let mut extra = String::new();
@@ -1288,16 +1452,49 @@ pub fn http_stream_plain(
     else {
         return transport();
     };
-    let mut gate = CancelIdle { cancel, idle, last: Instant::now(), why: None };
+    if cancel.load(Ordering::Acquire) {
+        return StreamEnd::Cancelled;
+    }
+    if still_valid.is_some_and(|f| !f()) {
+        return StreamEnd::Refused;
+    }
+    let mut gate = CancelIdle {
+        cancel,
+        still_valid,
+        idle,
+        last: Instant::now(),
+        why: None,
+    };
     if gate.check() == Flow::Stop {
         return gate.why.unwrap_or(StreamEnd::Cancelled);
     }
     let recv_ms = c_int::try_from(idle.as_millis().saturating_add(5_000)).unwrap_or(c_int::MAX);
     let mut hs = http_stream_boxed();
-    let opened = http_open_stream_result(&mut *hs, host_c.as_ptr(), port, path_c.as_ptr(), extra_c.as_ptr(), recv_ms, &mut gate);
+    let opened = http_open_with_timeouts_and_body_guarded(
+        &mut *hs,
+        host_c.as_ptr(),
+        port,
+        path_c.as_ptr(),
+        extra_c.as_ptr(),
+        "GET",
+        CONNECT_TIMEOUT_MS,
+        recv_ms,
+        MEDIA_SEND_TIMEOUT_MS,
+        None,
+        false,
+        &mut gate,
+        None,
+        still_valid,
+    );
     let end = match opened {
         Err(HttpOpenError::Status(status)) => StreamEnd::Status(u16::try_from(status).unwrap_or(0)),
-        Err(HttpOpenError::Stopped) => gate.why.unwrap_or(StreamEnd::Cancelled),
+        Err(HttpOpenError::Stopped) => gate.why.unwrap_or_else(|| {
+            if still_valid.is_some_and(|f| !f()) {
+                StreamEnd::Refused
+            } else {
+                StreamEnd::Cancelled
+            }
+        }),
         Err(_) => transport(),
         Ok(()) => {
             let mut buf = vec![0u8; 8192];
@@ -1346,6 +1543,80 @@ fn http_open_with_timeouts(
     restore_media_timeouts: bool,
     checkpoint: &mut dyn Checkpoint,
 ) -> Result<(), HttpOpenError> {
+    http_open_with_timeouts_and_body(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        connect_timeout_ms,
+        recv_timeout_ms,
+        send_timeout_ms,
+        open_deadline,
+        restore_media_timeouts,
+        checkpoint,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_open_with_timeouts_and_body(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    connect_timeout_ms: c_int,
+    recv_timeout_ms: c_int,
+    send_timeout_ms: c_int,
+    open_deadline: Option<Instant>,
+    restore_media_timeouts: bool,
+    checkpoint: &mut dyn Checkpoint,
+    body: Option<&[u8]>,
+) -> Result<(), HttpOpenError> {
+    http_open_with_timeouts_and_body_guarded(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        connect_timeout_ms,
+        recv_timeout_ms,
+        send_timeout_ms,
+        open_deadline,
+        restore_media_timeouts,
+        checkpoint,
+        body,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_open_with_timeouts_and_body_guarded(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    connect_timeout_ms: c_int,
+    recv_timeout_ms: c_int,
+    send_timeout_ms: c_int,
+    open_deadline: Option<Instant>,
+    restore_media_timeouts: bool,
+    checkpoint: &mut dyn Checkpoint,
+    body: Option<&[u8]>,
+    pre_send_valid: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), HttpOpenError> {
+    if pre_send_valid.is_some_and(|f| !f()) {
+        if !hs.is_null() {
+            unsafe { close_owned(&*hs) };
+        }
+        return Err(HttpOpenError::Stopped);
+    }
     if hs.is_null() || host.is_null() || path.is_null() {
         return Err(HttpOpenError::Transport);
     }
@@ -1408,6 +1679,7 @@ fn http_open_with_timeouts(
                 extra,
                 caller_accept,
                 method,
+                body,
                 open_deadline,
                 restore_media_timeouts,
                 pacer,
@@ -1485,6 +1757,9 @@ fn http_open_with_timeouts(
         if hs.interrupted() {
             return Err(HttpOpenError::Aborted); // torn down while resolving; no descriptor existed
         }
+        if pre_send_valid.is_some_and(|f| !f()) {
+            return Err(HttpOpenError::Stopped);
+        }
         let base_connect_ms = connect_timeout_ms.max(1);
         let (connect_budget_ms, caller_deadline_is_connect_ceiling) = match open_deadline {
             Some(at) => {
@@ -1519,6 +1794,10 @@ fn http_open_with_timeouts(
             close_owned(hs); // connected through a teardown: retire it rather than send on it
             return Err(HttpOpenError::Aborted);
         }
+        if pre_send_valid.is_some_and(|f| !f()) {
+            close_owned(hs);
+            return Err(HttpOpenError::Stopped);
+        }
         let one: c_int = 1;
         libc::setsockopt(
             fd,
@@ -1540,6 +1819,7 @@ fn http_open_with_timeouts(
             extra,
             caller_accept,
             method,
+            body,
             open_deadline,
             restore_media_timeouts,
             pacer,
@@ -1556,6 +1836,7 @@ unsafe fn perform_http_request(
     extra_s: &str,
     caller_accept: bool,
     method: &str,
+    body: Option<&[u8]>,
     open_deadline: Option<Instant>,
     restore_media_timeouts: bool,
     pacer: &mut Pacer,
@@ -1572,10 +1853,14 @@ unsafe fn perform_http_request(
     let host_hdr = host_header(host_s, port);
     // The process's one name, as the curl paths send it (`net::apply_user_agent`); none before boot.
     let ua = crate::net::user_agent_header_line();
+    let cl_hdr = match body {
+        Some(payload) => format!("Content-Length: {}\r\n", payload.len()),
+        None => String::new(),
+    };
     // HTTP/1.1 keep-alive is the default; omitting Connection lets the server reuse this
     // socket for the next HLS segment instead of forcing a fresh TCP handshake each time.
     let req = format!(
-        "{method} {path_s} HTTP/1.1\r\nHost: {host_hdr}\r\n{ua}{accept}{extra_s}\r\n"
+        "{method} {path_s} HTTP/1.1\r\nHost: {host_hdr}\r\n{ua}{accept}{cl_hdr}{extra_s}\r\n"
     );
     let bytes = req.as_bytes();
     let mut off = 0usize;
@@ -1601,6 +1886,32 @@ unsafe fn perform_http_request(
             return Err(error);
         }
         off += w as usize;
+    }
+    if let Some(payload) = body {
+        let mut body_off = 0usize;
+        while body_off < payload.len() {
+            let w = send_until(
+                fd,
+                payload[body_off..].as_ptr() as *const c_void,
+                payload.len() - body_off,
+                open_deadline,
+                pacer,
+            );
+            if w <= 0 {
+                let error = if hs.interrupted() {
+                    HttpOpenError::Aborted
+                } else if w == HTTP_READ_DEADLINE as isize {
+                    HttpOpenError::Deadline
+                } else if w == HTTP_READ_STOPPED as isize {
+                    HttpOpenError::Stopped
+                } else {
+                    HttpOpenError::Transport
+                };
+                close_owned(hs);
+                return Err(error);
+            }
+            body_off += w as usize;
+        }
     }
 
     // read until end of headers (\r\n\r\n), keeping any body bytes that follow
@@ -1743,7 +2054,11 @@ unsafe fn perform_http_request(
         close_owned(hs);
         return Err(error);
     }
-    if hs.content_length == 0 && hs.chunked == 0 {
+    let bodyless_status = (100..200).contains(&hs.status) || hs.status == 204 || hs.status == 304;
+    if bodyless_status
+        || method.eq_ignore_ascii_case("HEAD")
+        || (hs.content_length == 0 && hs.chunked == 0)
+    {
         finish_body(hs);
     }
     if restore_media_timeouts {
@@ -1816,6 +2131,9 @@ pub fn http_read_until(
     unsafe {
         let hs = &mut *hs;
         let n = n as usize;
+        if hs.framing_failed != 0 {
+            return -1;
+        }
         // A finished body is the clean end, answered before any framing is parsed. The drain may
         // have consumed the last chunk already, and a keep-alive connection stays open after it:
         // reading chunk framing off it would wait for bytes that never come.
@@ -1962,6 +2280,11 @@ pub fn http_read_until(
                 return r as c_int;
             }
             if r == 0 {
+                if hs.chunked == 0 && hs.content_length < 0 && hs.keep_alive == 0 {
+                    finish_body(hs);
+                    close_owned(hs);
+                    return 0;
+                }
                 let short = hs.content_length >= 0 && hs.consumed < hs.content_length;
                 close_owned(hs);
                 return if short { -1 } else { 0 };
@@ -2215,6 +2538,9 @@ pub fn http_drain_available(hs: *mut HttpStream, dst: &mut [u8]) -> c_int {
     }
     unsafe {
         let hs = &mut *hs;
+        if hs.framing_failed != 0 {
+            return -1;
+        }
         if hs.body_done != 0 {
             return 0;
         }

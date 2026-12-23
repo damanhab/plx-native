@@ -199,7 +199,9 @@ pub struct Grid {
     /// part of the canon.
     returning: bool,
     /// The owner announced that the focus it just seated is an arrival ([`arrive`](Grid::arrive)),
-    /// not a restore: the next `FocusMoved` onto this grid grows from rest. Cleared by the tick.
+    /// not a restore: the next `FocusMoved` onto this grid's entry grows from rest, however many
+    /// frames later it comes (the app delivers a reseat's move on the frame after the key, behind
+    /// that frame's tick). A return (`Enter::Restored`) and sleep clear it.
     arriving: bool,
 }
 
@@ -238,11 +240,20 @@ impl Grid {
         }
     }
 
+    /// Turn the landing play ([`GridSpec::animate_landings`]) on or off at run time, for an owner
+    /// that plays only some of its landings (the Library plays a server's re-list, not a page
+    /// fill or a query edit). Enabling adopts the current rows before later changes play.
+    /// A landing already playing finishes either way.
+    pub fn set_animate_landings(&mut self, on: bool) {
+        self.spec.landings = on;
+        self.landing.set_enabled(on);
+    }
+
     /// The owner is seating this grid's focus as the page's own ARRIVAL (its first poster, once the
     /// cards have landed or the page's head has moved): the `FocusMoved` it raises grows from rest
     /// on the standard lift spring, its caption band opening with it, as a deliberate move's does
     /// and as the dormant grid's waking does, instead of being adopted whole like a restore (a
-    /// seat the reader left). One `FocusMoved` takes it; the tick after it clears what it left.
+    /// seat the reader left). The next `FocusMoved` onto this entry takes it.
     pub fn arrive(&mut self) {
         self.arriving = true;
     }
@@ -322,8 +333,8 @@ impl Grid {
                 let left = from.filter(|k| k.entry == self.entry).and_then(|k| src.index_of(&k.elem));
                 // A deliberate move is the only focus change the eye should see travel; a restore
                 // or a reconcile is adopted whole by the next tick.
-                let arrival = arrived.is_some() && std::mem::take(&mut self.arriving);
-                let deliberate = arrival || matches!(by, By::Dir | By::Pointer);
+                let arrival = to.entry == self.entry && std::mem::take(&mut self.arriving) && arrived.is_some();
+                let deliberate = arrival || matches!(by, By::Dir | By::Script | By::Pointer);
                 // the reader has moved on from what the page returned with: a deliberate move, or
                 // focus gone from the grid's cards (a header control, a BACK that walks to one)
                 if deliberate || arrived.is_none() {
@@ -332,7 +343,15 @@ impl Grid {
                 if let Some(a) = arrived {
                     self.seen = if arrival { Seen::Deliberate(a) } else { Seen::of(by, a) };
                 }
-                self.focus_band(arrived.map(|i| i / self.spec.cols), deliberate);
+                let left_cards = arrived.is_none() && left.is_some();
+                // leaving the cards closes the band on its spring, even by a restore (BACK to the header)
+                self.focus_band(arrived.map(|i| i / self.spec.cols), deliberate || left_cards);
+                // Focus left the grid's cards: the card it left lets go now, from where its pop is,
+                // as a deliberate move's does on `arm`. Left to the tick, the frame that handles the
+                // key (drawn before its tick) read the card at rest, and it jumped back to its lift.
+                if left_cards {
+                    self.pop.let_go();
+                }
                 if let Some(cell) = arrived.filter(|_| deliberate) {
                     // the element is the one the key named, whatever index it has: the card focus
                     // left lets go as its own, and a let-go of the card named is taken up by
@@ -348,6 +367,7 @@ impl Grid {
             ScreenEvent::Enter(Enter::Restored) => {
                 // what the covered page slept through is stale: its seat comes back as it was left
                 self.returning = true;
+                self.arriving = false;
                 self.slept = false;
                 None
             }
@@ -377,8 +397,8 @@ impl Grid {
             self.returning = false;
         }
         let awake = !self.asleep();
-        self.arriving = false;
         if self.asleep() {
+            self.arriving = false;
             // nothing is lifted under the fade, and whatever was lets go like an unfocused grid's
             self.slept = true;
             self.seen = Seen::Nothing;
@@ -447,7 +467,7 @@ impl Grid {
         if self.dormant {
             self.landing.snap(src);
         } else {
-            self.play_landing(src, sy0, lifted, dt);
+            self.play_landing(src, sy0, lifted, dt, cx.modal, cx.page_image);
         }
         if focus.is_none() && !self.landing.has_takeover() {
             self.focus_band(None, false);
@@ -509,7 +529,7 @@ impl Grid {
     /// measured under the bands the last frame DREW ([`bands_was`](Self::bands_was): a focus the reader did not
     /// move settled the caption band on another row), so the band's move plays on the landing's
     /// spring with the cards. Whether a card crossed a line break is judged under the bands that stand now.
-    fn play_landing<H: Host, S: CardSource<H>>(&mut self, src: &S, sy0: f32, lifted: Option<(usize, f32)>, dt: f32) {
+    fn play_landing<H: Host, S: CardSource<H>>(&mut self, src: &S, sy0: f32, lifted: Option<(usize, f32)>, dt: f32, modal: plx_machine::machine::ModalRead, page_image: plx_machine::machine::PageImageRead) {
         let scroll_moved = match self.spec.scroll {
             ScrollMode::Own => self.scroll.pos - sy0,
             ScrollMode::External => self.shift,
@@ -545,7 +565,7 @@ impl Grid {
             (r.w, r.h)
         };
         let occupy = Occupancy { slot: &slot, size };
-        self.landing.step(dt, (self.spec.style.k_scroll, self.spec.style.k_scale), Some(&occupy));
+        self.landing.step(dt, (self.spec.style.k_scroll, self.spec.style.k_scale), Some(&occupy), modal, page_image);
     }
 
     /// The focused element moved from cell `p` to cell `q` because the CONTENT changed: its pop goes
@@ -880,7 +900,7 @@ impl Grid {
         // (`card_row::lead_focused`). It still resolves once; the draw below reuses the answer.
         let lead = paints.last().filter(|&&(.., focused, _)| focused).and_then(|(i, s, _, paint)| {
             let CardPaint { rect, p, .. } = paint.as_ref()?;
-            Some(card_row::lead_focused(*p, &src.art(*i), *rect, *s))
+            Some(card_row::lead_focused(*p, &src.art(*i), *rect, *s, &self.spec.style))
         });
         // Captions BENEATH the tiles: every caption of the frame is painted before any tile, so a
         // line that is still arriving (the band opening under the focused row) never paints over
@@ -1059,7 +1079,7 @@ impl Grid {
     /// Hands `read` the label card `i` carries, `None` when it carries none: with value lines
     /// the source's own cached label (every card has one), otherwise the one `paint` holds
     /// (the focused card's, or the closing band's of a card the focus left).
-    fn with_caption<H: Host, S: CardSource<H>, R>(
+    fn with_caption<H: Host, S: CardSource<H> + ?Sized, R>(
         &self, src: &S, i: usize, paint: &CardPaint, read: impl FnOnce(&super::TileLabel) -> R,
     ) -> Option<R> {
         if self.spec.value_line { Some(src.with_label(i, read)) }
@@ -1070,7 +1090,7 @@ impl Grid {
     /// ahead of every tile ([`draw`](Self::draw)). `focused` marks the lifted card: it opens the
     /// `devtriggers` card probe. A grid in value-line mode paints no block here
     /// ([`draw_value`](Self::draw_value) paints its line after the tiles).
-    fn draw_caption<H: Host, S: CardSource<H>>(
+    fn draw_caption<H: Host, S: CardSource<H> + ?Sized>(
         &self, f: &DrawFrame<'_, '_, H>, src: &S, i: usize, paint: &CardPaint, s: f32, focused: bool,
     ) {
         #[cfg(feature = "devtriggers")]
@@ -1085,7 +1105,7 @@ impl Grid {
 
     /// The sort value line under card `paint` (the source's cached label), painted AFTER every
     /// tile ([`draw`](Self::draw)): `focused` marks the lifted card, whose value is drawn bold.
-    fn draw_value<H: Host, S: CardSource<H>>(
+    fn draw_value<H: Host, S: CardSource<H> + ?Sized>(
         &self, f: &DrawFrame<'_, '_, H>, src: &S, i: usize, paint: &CardPaint, s: f32, focused: bool,
     ) {
         if !self.spec.value_line {
@@ -1133,7 +1153,8 @@ impl Grid {
         } else {
             card_row::draw_tile(p, src.art(i), rect, s, &self.spec.style, src.progress(i));
         }
-        src.overlay(p, i, &Tile { rect, scale: s, radius: self.spec.style.tile_radius(rect, s), focused }, f.measure);
+        let pop = super::pop_progress(s, i, self.entry, src, f.cx, self.spec.style.focus_scale);
+        src.overlay(p, i, &Tile { rect, scale: s, radius: self.spec.style.tile_radius(rect, s), focused, pop }, f.measure);
     }
 
     /// Test support: the captions [`draw`](Self::draw) puts on screen now, `(card index, alpha of its
@@ -1211,7 +1232,7 @@ impl Grid {
             }
             let pr = p.alpha(a);
             card_row::draw_tile(pr, src.art(i), rect, 1.0, &self.spec.style, src.progress(i));
-            src.overlay(pr, i, &Tile { rect, scale: 1.0, radius: self.spec.style.tile_radius(rect, 1.0), focused: false }, f.measure);
+            src.overlay(pr, i, &Tile { rect, scale: 1.0, radius: self.spec.style.tile_radius(rect, 1.0), focused: false, pop: 0.0 }, f.measure);
         }
     }
 
@@ -1321,7 +1342,7 @@ impl Grid {
                 continue;
             }
             if lifted == Some(g.key) {
-                crate::popover::set_lift_owns(true);
+                if let Some(k) = f.lifted { f.leaves_out(k.entry, k.elem); }
                 continue;
             }
             let cell = self.cell(g.was, &bands);
@@ -1332,8 +1353,13 @@ impl Grid {
             }
             let pr = p.alpha(a);
             card_row::draw_tile(pr, ghosts.art(j), rect, s, &self.spec.style, ghosts.progress(j));
-            let tile = Tile { rect, scale: s, radius: self.spec.style.tile_radius(rect, s), focused: g.focused };
+            let tile = Tile { rect, scale: s, radius: self.spec.style.tile_radius(rect, s), focused: g.focused, pop: crate::widgets::pop_factor(s, self.spec.style.focus_scale) };
             ghosts.overlay(pr, j, &tile, f.measure);
+            // In value-line mode every ghost keeps its own value line while it fades.
+            if self.spec.value_line {
+                self.draw_value(f, ghosts, j, &CardPaint { rect, p: pr, label: None }, s, false);
+                continue;
+            }
             // The focused card's caption stays as drawn until the landing steps: from then on it is
             // the new focus card's, which moves with the focus.
             if g.focused && self.landing_waiting() {

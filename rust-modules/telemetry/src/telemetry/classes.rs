@@ -363,6 +363,8 @@ pub enum AttemptOrigin {
     /// The viewer chose a quality, from the menu or from the failure screen, and the open follows
     /// from that choice (including an Original they asked for).
     QualityChange,
+    /// The viewer changed playback speed or audio processing, requiring a new route.
+    ViewerReconfigure,
     /// The app changed the delivery on its own: a link fallback or an automatic Original attempt.
     AutoHandoff,
     /// The app reopened a route after a failed open: the rollback from Original, or the HLS that
@@ -377,10 +379,11 @@ pub enum AttemptOrigin {
 }
 
 impl AttemptOrigin {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fresh,
         Self::UserRetry,
         Self::QualityChange,
+        Self::ViewerReconfigure,
         Self::AutoHandoff,
         Self::Recovery,
         Self::Resume,
@@ -392,6 +395,7 @@ impl AttemptOrigin {
             Self::Fresh => "fresh",
             Self::UserRetry => "user_retry",
             Self::QualityChange => "quality_change",
+            Self::ViewerReconfigure => "viewer_reconfigure",
             Self::AutoHandoff => "auto_handoff",
             Self::Recovery => "recovery",
             Self::Resume => "resume",
@@ -498,7 +502,7 @@ impl TraceOutcome {
 
 /// **How long a native Load spent in flight, as a bucket — never the millisecond count.**
 ///
-/// Recorded once per attempt, either when `player::threads::load_thread`'s Load-returned gate
+/// Recorded once per attempt, either when `plx_play_feed::native_load::load_thread`'s Load-returned gate
 /// opens (the ordinary case) or when issue #74 D.1.4's `player::pump::NATIVE_LOAD_BUDGET` fires
 /// first (the k5lp hang this bucket exists to make visible on a dashboard rather than only in a
 /// device log). A duration is exactly the kind of measurement `PlaybackErrorContext`'s other
@@ -802,10 +806,16 @@ pub enum DemuxExitClass {
     LoadRefused = 16,
     /// Any other exit.
     Other = 17,
+    /// Receiver passthrough lane refused to pack audio (missing/unsupported core, missing EXSS, or MAT error).
+    ReceiverPackRefused = 18,
+    /// High-bitrate eARC kernel lease (`/dev/earc_route`) could not be armed before `Load`.
+    ReceiverLeaseRefused = 19,
+    /// `KADP_AUDIO_FeedRenderer` interposer seam could not resolve `libkadaptor.so.2`.
+    ReceiverSeamUnavailable = 20,
 }
 
 impl DemuxExitClass {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::None,
         Self::HttpsReserveFailed,
         Self::HttpsOpenFailed,
@@ -824,6 +834,9 @@ impl DemuxExitClass {
         Self::NoAccessUnits,
         Self::LoadRefused,
         Self::Other,
+        Self::ReceiverPackRefused,
+        Self::ReceiverLeaseRefused,
+        Self::ReceiverSeamUnavailable,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -846,6 +859,9 @@ impl DemuxExitClass {
             Self::NoAccessUnits => "no_access_units",
             Self::LoadRefused => "load_refused",
             Self::Other => "other",
+            Self::ReceiverPackRefused => "receiver_pack_refused",
+            Self::ReceiverLeaseRefused => "receiver_lease_refused",
+            Self::ReceiverSeamUnavailable => "receiver_seam_unavailable",
         }
     }
 
@@ -874,6 +890,10 @@ impl DemuxExitClass {
             14 => Self::DemuxPanicked,
             15 => Self::NoAccessUnits,
             16 => Self::LoadRefused,
+            17 => Self::Other,
+            18 => Self::ReceiverPackRefused,
+            19 => Self::ReceiverLeaseRefused,
+            20 => Self::ReceiverSeamUnavailable,
             _ => Self::Other,
         }
     }
@@ -926,8 +946,65 @@ impl TransferAgeClass {
     }
 }
 
+/// Physical executor that owned the terminal attempt. A PMS delivery such as Original can run
+/// through either executor, so delivery alone cannot answer this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorBackendClass { Unknown, Feed, Uri }
+impl ErrorBackendClass {
+    pub const ALL: [Self; 3] = [Self::Unknown, Self::Feed, Self::Uri];
+    pub const fn code(self) -> &'static str {
+        match self { Self::Unknown => "unknown", Self::Feed => "feed", Self::Uri => "uri" }
+    }
+}
+
+/// Stage of the terminal failure, only from the addressed current attempt or a known plan
+/// refusal. A source switch's prior failure never labels the new attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalStageClass { Unknown, Planning, Open, Decode, Presentation, Release }
+impl TerminalStageClass {
+    pub const ALL: [Self; 6] = [Self::Unknown, Self::Planning, Self::Open,
+        Self::Decode, Self::Presentation, Self::Release];
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown", Self::Planning => "planning", Self::Open => "open",
+            Self::Decode => "decode", Self::Presentation => "presentation",
+            Self::Release => "release",
+        }
+    }
+}
+
+/// **Why a detail-page trailer preview was refused before it opened** (Sentry PLX-NATIVE-23, on
+/// 0.9.0 PLX-NATIVE-1G): the closed domain of `playback.preview_refusal`. A preview takes only a
+/// plain direct play, and the resolve checks it in this fixed order, so the FIRST condition that
+/// fails is the one named:
+///
+/// 1. `no_part`: the item has no media part to play at all;
+/// 2. `not_direct`: a direct play was not on offer before Auto quality chose a delivery, so the
+///    route was going to be a transcode or a remux. That is the server's decision, but also a link
+///    or quality policy that denies direct play and a track the TV cannot play as it is; this
+///    domain does not tell those apart;
+/// 3. `adaptive`: a direct play WAS on offer, and Auto did not keep the Original. That is Auto's
+///    bandwidth probe finding the link too slow, the probe coming back inconclusive, or the link
+///    not being classified yet; this domain does not tell those apart.
+///
+/// A direct play that was on offer and that Auto kept, then lost to a later demotion (an
+/// enhancement's remux), is also named `not_direct`: the fall-through. A route that is still the
+/// direct play a preview takes is never refused, so this domain has no "none". It rides a report
+/// only when the failure kind is `preview_not_direct`; every value is a code of this enum and
+/// nothing the server said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewRefusal { NotDirect, NoPart, Adaptive }
+impl PreviewRefusal {
+    pub const ALL: [Self; 3] = [Self::NotDirect, Self::NoPart, Self::Adaptive];
+    pub const fn code(self) -> &'static str {
+        match self { Self::NotDirect => "not_direct", Self::NoPart => "no_part", Self::Adaptive => "adaptive" }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaybackErrorContext {
+    pub backend: ErrorBackendClass,
+    pub terminal_stage: TerminalStageClass,
     pub delivery: DeliveryClass,
     pub selected: QualityClass,
     pub requested: QualityClass,
@@ -964,8 +1041,47 @@ pub struct PlaybackErrorContext {
     /// nothing else: the callback's string is free text that can carry a URI or a path and has no
     /// field here.
     pub pipeline_error: i32,
+    /// Sampling rate class of compressed audio handed to the TV's native decoder (`unknown` when
+    /// unmeasured, or for URI, app-decoded PCM, speed, DTS core, or receiver passthrough).
+    pub audio_rate: AudioRateClass,
     /// Only for a refusal the server made at `/decision` — see [`RefusalContext`].
     pub refusal: Option<RefusalContext>,
+    /// Which condition refused a trailer preview — see [`PreviewRefusal`]. `Some` only for a
+    /// session whose plan carried the preview verdict; the wire sends it only for the
+    /// `preview_not_direct` kind.
+    pub preview_refusal: Option<PreviewRefusal>,
+}
+
+/// The measured sampling rate of compressed audio handed to the TV's native decoder, bucketed
+/// against [`plx_os::devcaps::AUDIO_RATE_CEILING`] (48 kHz; #1822). `Unknown` covers URI, no audio,
+/// app-decoded PCM, playback speed, DTS core extraction, and receiver passthrough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioRateClass {
+    Unknown,
+    AtMost48k,
+    Above48k,
+}
+
+impl AudioRateClass {
+    pub const ALL: [Self; 3] = [Self::Unknown, Self::AtMost48k, Self::Above48k];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::AtMost48k => "le_48k",
+            Self::Above48k => "above_48k",
+        }
+    }
+
+    pub const fn from_hz(hz: i32) -> Self {
+        if hz <= 0 {
+            Self::Unknown
+        } else if hz <= plx_os::devcaps::AUDIO_RATE_CEILING as i32 {
+            Self::AtMost48k
+        } else {
+            Self::Above48k
+        }
+    }
 }
 
 /// The video codec, as a CLOSED domain.
@@ -1120,17 +1236,23 @@ pub enum FailureClass {
     /// The resolve produced no playable plan and no verdict: no Engine ever ran (a resolve with no
     /// client, or whose worker never spawned).
     ResolveFailed,
+    TunersBusy,
     /// A hero/trailer preview refused because its route was not a direct play.
     PreviewNotDirect,
+    /// The app's own refusal: this build composed no backend that can play the item (on Tizen, every
+    /// refused play), so the server was never asked. Distinct from [`DecisionRefused`](Self::DecisionRefused),
+    /// which is the server's.
+    NoQualifiedBackend,
+    ServerStopped,
     /// Everything else. Honest rather than tidy.
     Unspecified,
 }
 
 impl FailureClass {
-    /// Every class, so a test can hold the declared `playback.failed` domain to the enum it is
-    /// built from.
-    #[cfg(any(test, feature = "test-support"))]
-    pub const ALL: [Self; 14] = [
+    /// Every class, in declaration order. The consent legend's failure-kind row is built from it
+    /// (every class reaches the handled report), and a test holds the declared `playback.failed`
+    /// domain to the enum it is built from.
+    pub const ALL: [Self; 17] = [
         Self::DecisionRefused,
         Self::PlaybackPolicy,
         Self::NoVideoTranscodeTarget,
@@ -1143,7 +1265,10 @@ impl FailureClass {
         Self::LoadTimeout,
         Self::ReleaseTimeout,
         Self::ResolveFailed,
+        Self::TunersBusy,
         Self::PreviewNotDirect,
+        Self::NoQualifiedBackend,
+        Self::ServerStopped,
         Self::Unspecified,
     ];
 
@@ -1163,7 +1288,10 @@ impl FailureClass {
             Self::LoadTimeout => "load_timeout",
             Self::ReleaseTimeout => "release_timeout",
             Self::ResolveFailed => "resolve_failed",
+            Self::TunersBusy => "tuners_busy",
             Self::PreviewNotDirect => "preview_not_direct",
+            Self::NoQualifiedBackend => "no_qualified_backend",
+            Self::ServerStopped => "server_stopped",
             Self::Unspecified => "unspecified",
         }
     }

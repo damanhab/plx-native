@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::registry::{merged_ranges, row_neighbourhood, tile_facts, LibraryIdentity, LibraryLike, LibrarySectionIdentity};
+use plx_ui::a11y::{A11y, A11yPath, Seg};
 use plx_ui::caption_policy::CaptionPolicy;
 use plx_ui::cards as ui_cards;
 use plx_ui::cards::{CardSource, Grid, GridSpec, Tile};
@@ -36,6 +37,7 @@ pub(super) fn grid_art(item: &plx_data::pms::PmsMovie) -> Art<'_> {
 }
 
 /// The standard focused caption policy; a grid sorted by a value draws its value line instead.
+#[cfg(test)]
 pub(super) fn caption_policy() -> CaptionPolicy { crate::registry::captions::policy() }
 
 /// A grid card's label under `policy`: the focused caption band shows exactly what the Under
@@ -43,8 +45,8 @@ pub(super) fn caption_policy() -> CaptionPolicy { crate::registry::captions::pol
 /// a season on Home; a collection's details line is its size, and a name its face cuts rides it). An episode is a landscape still, not a poster, and keeps its own block in the
 /// legacy band ([`captions::still_label`](crate::registry::captions::still_label)).
 pub(super) fn grid_label(item: &plx_data::pms::PmsMovie, policy: &CaptionPolicy) -> ui_cards::TileLabel {
-    if item.kind == 3 { return crate::registry::captions::still_label(item, false, ""); }
-    crate::registry::captions::label(policy, &tile_facts::caption_facts(item), None, false)
+    if item.kind == 3 { return crate::registry::captions::still_label(item, ""); }
+    crate::registry::captions::label(policy, &tile_facts::caption_facts(item), None)
 }
 
 #[derive(Default)]
@@ -103,7 +105,7 @@ struct Window {
 /// invalidates formatting; walking focus only changes the shared component's presentation.
 #[derive(Default)]
 struct CaptionCache {
-    language: Option<plx_platform::i18n::Language>,
+    language: Option<plx_os::i18n::Language>,
     format: String,
     sort: String,
     /// The calendar date the labels were worded for: "Today" and "Yesterday" go stale at midnight.
@@ -146,12 +148,30 @@ pub(super) struct GridPart {
     /// Render history for the at-rest poster lookahead (`lookahead.rs`); never logical state.
     rest: super::lookahead::Rest,
     captions: std::cell::RefCell<CaptionCache>,
+    /// Where a server's re-list stands: only its landing plays (`Grid::set_animate_landings`).
+    relist: Relist,
+    /// The cards the re-list removed, by `elem_key`, kept for the landing's ghosts while it plays.
+    ghosts: HashMap<u64, plx_data::pms::PmsMovie>,
     #[cfg(test)]
     test_ops: PublicationOps,
 }
 
+/// A server's re-list (`ListingView::relisting`): the grid plays its landing as Home and the
+/// Watchlist play theirs (survivors slide, new cards fade in, removed ones fade out where they
+/// stood). Page fills and query edits keep cutting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Relist {
+    #[default]
+    Idle,
+    /// The re-list is out: the old rows are shown and the landing play is on.
+    Armed,
+    /// Its rows are projected; the landing plays from the next tick and is let go when it ends.
+    Swapped,
+}
+
 impl GridPart {
     pub(super) fn clear_projection(&mut self) {
+        self.end_relist();
         self.total = 0;
         self.windows.clear();
         self.applied.clear();
@@ -166,7 +186,7 @@ impl GridPart {
         // The retained snapshot is a read-publication cache, not another cursor. Its placement
         // projection and identity are traversed below; its Arc address never enters logical state.
         let Self { entry: _, group, total, windows, applied: _, pins: _, known, identity, layout, scroll, target_layout,
-            scroll_target, grid, snapshot: _, indexes: _, rest: _, captions: _, #[cfg(test)] test_ops: _ } = self;
+            scroll_target, grid, snapshot: _, indexes: _, rest: _, captions: _, relist: _, ghosts: _, #[cfg(test)] test_ops: _ } = self;
         c.u32(group.0).u32(*total as u32).seq(windows.len());
         for w in windows {
             c.u32(w.first as u32).seq(w.elems.len());
@@ -207,6 +227,8 @@ impl GridPart {
             indexes: GridIndexes::default(),
             rest: Default::default(),
             captions: Default::default(),
+            relist: Relist::Idle,
+            ghosts: HashMap::new(),
             #[cfg(test)] test_ops: PublicationOps::default(),
         }
     }
@@ -221,9 +243,28 @@ impl GridPart {
     pub(super) fn on<H: LibraryLike>(&mut self, ev: &ScreenEvent<H>, cx: &Cx<'_, H>,
         fx: &mut Effects<'_, H>, scroll: f32) -> f32 {
         self.grid.set_page(CONTENT_TOP + self.layout.grid_top(), scroll);
-        let src = GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: caption_policy(), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions };
+        let src = GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: crate::registry::captions::policy_for(H::screen_inputs(cx)), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions };
         let _ = self.grid.on(ev, cx, &src, fx);
-        if matches!(ev, ScreenEvent::Tick(_)) { self.grid.landed_shift() } else { 0.0 }
+        if !matches!(ev, ScreenEvent::Tick(_)) { return 0.0; }
+        // The re-list's landing started on this tick or has ended: once it is no longer playing
+        // the play is let go, and the ghosts with it.
+        if self.relist == Relist::Swapped && !self.grid.landing_pending() && !self.grid.has_ghosts() {
+            if H::listing(cx).relisting() {
+                self.relist = Relist::Armed;
+                self.ghosts.clear();
+            } else {
+                self.end_relist();
+            }
+        }
+        self.grid.landed_shift()
+    }
+
+    fn end_relist(&mut self) {
+        if self.relist != Relist::Idle {
+            self.grid.set_animate_landings(false);
+        }
+        self.relist = Relist::Idle;
+        self.ghosts.clear();
     }
 
     /// Hold the grid's cards at rest while the page is still dissolving in ([`Grid::dormant`]); the
@@ -258,7 +299,7 @@ impl GridPart {
         self.scroll_target = scroll_target;
         self.grid.set_columns(layout.cols(), layout.style(), MARGIN_X);
         self.grid.set_value_line(layout.value_line());
-        self.grid.set_caption_policy(Some(caption_policy()));
+        // The owner supplies the frame's band policy through set_band_policy below.
         self.grid.set_page(CONTENT_TOP + layout.grid_top(), scroll);
     }
 
@@ -278,6 +319,7 @@ impl GridPart {
         for (at, (elem, _)) in self.known.iter().enumerate() {
             self.indexes.known.entry(*elem).or_insert(at);
         }
+        self.end_relist();
         self.total = 0;
         self.windows.clear();
         self.applied.clear();
@@ -300,12 +342,46 @@ impl GridPart {
         ranges: Vec<Range<usize>>) {
         let view = H::listing(cx);
         let ranges = merged_ranges(ranges, view.total().max(0) as usize);
+        let same_listing = self.snapshot.as_ref().is_some_and(|old| old.view().id() == view.id());
+        if !same_listing { self.end_relist(); }
+        if view.relisting() && self.relist == Relist::Idle {
+            self.relist = Relist::Armed;
+            self.grid.set_animate_landings(true);
+        }
         if self.snapshot.as_ref().is_some_and(|old| view.same_items(old.view())) && ranges == self.applied {
             return;
         }
         self.captions.borrow_mut().labels.clear();
+        // The re-list's rows: what leaves is kept for the landing's ghosts.
+        // A completed window can land while another re-list is already owed. Its removed cards
+        // still belong to THIS landing, even though `relisting` remains true.
+        let swap = same_listing && self.relist != Relist::Idle
+            && self.snapshot.as_ref().is_some_and(|old| !view.same_items(old.view()));
+        let old = if swap { self.snapshot.take() } else { None };
+        let was: Vec<(u32, usize)> = if swap {
+            self.windows.iter().flat_map(|w| w.elems.iter().enumerate().map(move |(n, e)| (*e, w.first + n))).collect()
+        } else { Vec::new() };
         self.snapshot = Some(view.retain());
         self.project(view, keys, ranges);
+        if let Some(old) = old {
+            self.keep_ghosts(view, old.view(), &was);
+            self.relist = Relist::Swapped;
+        }
+    }
+
+    /// The cards of the old rows that are not in the new ones, where the new rows have landed
+    /// (an unloaded cell of the new listing says nothing about what left).
+    fn keep_ghosts(&mut self, view: plx_data::stores::browse::ListingView<'_>,
+        old: plx_data::stores::browse::ListingView<'_>, was: &[(u32, usize)]) {
+        for &(elem, index) in was {
+            if self.indexes.index_of(elem).is_some() { continue; }
+            // The new end proves a tail card left, including when the whole listing is empty.
+            // An unloaded cell inside the listing cannot prove that its old occupant left.
+            if index < view.total().max(0) as usize && view.item(index).is_none() { continue; }
+            if let Some(item) = old.item(index) {
+                self.ghosts.insert(ui_cards::elem_key(&elem), item.clone());
+            }
+        }
     }
 
     fn project(&mut self, view: plx_data::stores::browse::ListingView<'_>, keys: &mut KeyRegistry,
@@ -411,8 +487,8 @@ impl GridPart {
         let rows = len.div_ceil(cols).min(self.layout.rows);
         for index in super::lookahead::candidates(painted, cols, rows, len, ahead, self.rest.forward()) {
             let Some(item) = view.item(index) else { continue };
-            let Some((srv, path, w, h)) = plx_ui::widgets::card_art_request(&grid_art(item)) else { continue };
-            if plx_ui::tex::warm_ahead_on(srv, path, w, h, false) != Warm::Known { return; }
+            let Some(q) = plx_ui::widgets::card_art_request_fitted(&grid_art(item), self.layout.style().fit) else { continue };
+            if plx_ui::tex::warm_ahead_on(q.srv, q.path, q.w, q.h, q.png, q.derive) != Warm::Known { return; }
         }
     }
 
@@ -452,7 +528,7 @@ impl GridPart {
 
     /// The grid's content, read off the published items. O(1) to build: borrows, no copy.
     fn source<'a, 'v, H: LibraryLike>(&'a self, cx: &Cx<'v, H>) -> GridSrc<'a, 'v> {
-        GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: caption_policy(), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions }
+        GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: crate::registry::captions::policy_for(H::screen_inputs(cx)), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions }
     }
 
     /// The painter the grid draws and registers stops through: the page's alpha, and the stops
@@ -494,6 +570,12 @@ impl GridPart {
 
     #[cfg(test)]
     pub(super) fn window(&self) -> std::ops::Range<usize> { self.window_of(self.total) }
+
+    /// Test support: a landing is playing, and the ghost keys it names with the cards kept for them.
+    #[cfg(test)]
+    pub(super) fn relist_probe(&self) -> (bool, Vec<Option<String>>) {
+        (self.grid.landing_pending(), self.grid.ghost_keys().map(|k| self.ghosts.get(&k).map(|m| m.rk.clone())).collect())
+    }
 }
 
 /// The content panel the grid's stops are clipped to.
@@ -506,6 +588,12 @@ thread_local! {
     /// Every `(index, Tile.scale)` the grid handed `CardSource::overlay`, in paint order: what the
     /// card renderer is given, for tests that assert on it instead of recomputing it.
     pub(super) static OVERLAID: std::cell::RefCell<Vec<(usize, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The key of the sort the listing is in ("" when it names none): what the sort value lines
+/// show, for the cards and for a re-list's ghosts alike.
+fn sort_key<'a>(view: &'a plx_data::stores::browse::ListingView<'_>) -> &'a str {
+    view.sorts().get(view.sort_index()).map_or("", |sort| sort.key.as_str())
 }
 
 /// The grid's `CardSource`: the published items read through the part's element index. Built from
@@ -533,8 +621,8 @@ impl GridSrc<'_, '_> {
     fn with_tile_label<R>(&self, i: usize, read: impl FnOnce(&ui_cards::TileLabel) -> R) -> R {
         let Some(item) = self.view.item(i) else { return read(&ui_cards::TileLabel::default()) };
         if self.values {
-            let key = self.view.sorts().get(self.view.sort_index()).map_or("", |sort| sort.key.as_str());
-            let locale = plx_platform::i18n::current();
+            let key = sort_key(&self.view);
+            let locale = plx_os::i18n::current();
             let mut cache = self.captions.borrow_mut();
             if cache.language != Some(locale.language()) || cache.format != locale.format_locale() || cache.sort != key
                 || cache.today != self.today {
@@ -566,10 +654,22 @@ impl<H: Host<Elem = u32>> CardSource<H> for GridSrc<'_, '_> {
     fn progress(&self, i: usize) -> Option<f32> {
         self.view.item(i).filter(|item| item.kind != 3).and_then(|item| item.resume_frac())
     }
+    /// The item's own title, whatever the caption policy shows under the focused card.
+    fn a11y_title(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
+        self.view.item(i).map(|item| std::borrow::Cow::Borrowed(item.title.as_str()))
+    }
+    /// A slot whose page has not landed draws a skeleton (`loaded` stays true so the grid paints
+    /// it), and is not loaded: it holds no item.
+    fn a11y_loaded(&self, i: usize) -> bool { self.view.item(i).is_some() }
+    /// The item's ratingKey (a collection's, on the Collections page): what a by-id press names to stay
+    /// on the title it read. A slot whose page has not landed has none.
+    fn subject(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
+        self.view.item(i).filter(|item| !item.rk.is_empty()).map(|item| std::borrow::Cow::Borrowed(item.rk.as_str()))
+    }
     fn overlay(&self, p: Painter, i: usize, tile: &Tile, measure: &dyn Measure) {
         #[cfg(test)] OVERLAID.with(|seen| seen.borrow_mut().push((i, tile.scale)));
         if let Some(item) = self.view.item(i).filter(|item| item.kind == 3) {
-            plx_ui::widgets::still_overlay(p, &tile_facts::of(item), tile.rect, tile.radius, false, measure);
+            plx_ui::widgets::still_overlay(p, &tile_facts::of(item), tile.rect, tile.radius, plx_ui::widgets::StillFooter::Shelf, measure);
         }
         // A smart collection wears its mark, focused or not, on the popped tile's rect.
         if self.collections() && self.view.item(i).is_some_and(|item| item.smart) {
@@ -683,10 +783,38 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
         let index = (row * cols + col).min(self.total.saturating_sub(1));
         FocusKey { entry: self.entry, elem: self.elem_at(index).unwrap_or(0) }
     }
+
+    /// **`grid.card.<i>`**, `i` the card's place in the listing (the shared cards' `card.<i>` under the
+    /// grid's name). The title is its label and the ratingKey ([`CardSource::subject`]) its subject; a
+    /// slot whose page has not landed is a card with `loaded` false. Only a slot that holds a key
+    /// (the visible rows, the look-ahead, the focus and the remembered seat: `windows`) has an id, as
+    /// only it can be focused: `GroupSpec::len` is the whole listing.
+    fn a11y(&self, key: &u32, cx: &Cx<'_, H>) -> Option<A11y<'_>> {
+        let i = self.index_of(*key)?;
+        Some(ui_cards::card_a11y::<H, _>(A11yPath::new().name("grid"), &self.source(cx), i))
+    }
+
+    /// Every card that holds a key, in listing order.
+    fn a11y_elems(&self, g: GroupId, _cx: &Cx<'_, H>, out: &mut Vec<u32>) {
+        if g == self.group {
+            out.extend(self.windows.iter().flat_map(|w| w.elems.iter().copied()));
+        }
+    }
+
+    /// The inverse of [`Self::a11y`]: the slot a path names by its index, when it holds a key.
+    fn a11y_find(&self, path: &A11yPath, cx: &Cx<'_, H>) -> Option<u32> {
+        let mut segs = path.segs();
+        let i = match (segs.next(), segs.next(), segs.next(), segs.next()) {
+            (Some(Seg::Name("grid")), Some(Seg::Name("card")), Some(Seg::Index(i)), None) => i,
+            _ => return None,
+        };
+        let elem = self.elem_at(i)?;
+        Focusable::<H>::a11y(self, &elem, cx).filter(|a| a.path == *path).map(|_| elem)
+    }
 }
 
 impl<H: LibraryLike> Part<H> for GridPart {
-    fn prepare(&mut self, _budget: &mut Budget, cx: &Cx<'_, H>) { self.prepare_ahead(super::lookahead::rows(), cx); }
+    fn prepare(&mut self, _budget: &mut Budget, cx: &Cx<'_, H>) { self.prepare_ahead(H::screen_inputs(cx).runtime_policy.lookahead_rows, cx); }
 
     fn draw(&mut self, f: &mut plx_ui::screen::DrawFrame<'_, '_, H>, _rect: Rect) {
         // Metadata still pages ahead via LibraryWork::Want. Hidden artwork waits until visible
@@ -695,6 +823,13 @@ impl<H: LibraryLike> Part<H> for GridPart {
         // default), whose own slots the source protects. The grid also registers the stops of the
         // cards it draws.
         let p = Self::painter(f);
+        if self.grid.has_ghosts() {
+            // Under the cards that slide over their cells.
+            let view = H::listing(f.cx);
+            let sort = self.layout.value_line().then(|| sort_key(&view));
+            let ghosts = GhostSrc { items: self.grid.ghost_keys().map(|key| self.ghosts.get(&key)).collect(), policy: crate::registry::captions::policy_for(H::screen_inputs(f.cx)), sort, today: H::today(f.cx) };
+            self.grid.paint_ghosts(f, p, &ghosts);
+        }
         let src = self.source(f.cx);
         self.grid.draw(f, p, &src);
     }
@@ -704,7 +839,7 @@ impl<H: LibraryLike> Part<H> for GridPart {
 mod caption_cache_review_tests {
     use super::*;
     use plx_data::{browse::view::ListingSnapshot, pms::PmsMovie};
-    use plx_platform::i18n::{language_on_this_thread_for_test, Preference};
+    use plx_os::i18n::{language_on_this_thread_for_test, Preference};
 
     #[test]
     fn review_caption_cache_borrows_words_and_invalidates_stale_publications() {
@@ -727,7 +862,7 @@ mod caption_cache_review_tests {
         {
             let _ru = language_on_this_thread_for_test(Preference::Ru);
             src.with_tile_label(0, |_| {});
-            assert_eq!(cache.borrow().language, Some(plx_platform::i18n::current().language()));
+            assert_eq!(cache.borrow().language, Some(plx_os::i18n::current().language()));
         }
         let changed = listing.clone().with_page(0, vec![PmsMovie { title: "Replaced".into(), ..Default::default() }]);
         src.view = changed.view();
@@ -744,4 +879,61 @@ mod caption_cache_review_tests {
             "a new date rebuilds the label");
         assert_eq!(cache.borrow().today, Some([2026, 10, 31]));
     }
+
+    /// A re-list's ghost under sort value lines keeps the value line every card wears,
+    /// not the focused band's.
+    #[test]
+    fn a_ghost_under_value_lines_keeps_its_value_line() {
+        let _guard = plx_base::testlock::serial();
+        let _locale = language_on_this_thread_for_test(Preference::En);
+        let item = PmsMovie { title: "Gone".into(), year: 1997, rating: "PG-13".into(), ..Default::default() };
+        let label = |sort| GhostSrc { items: vec![Some(&item)], policy: CaptionPolicy::default(), sort, today: None }.ghost_label(0);
+        let sort_info = |l: ui_cards::TileLabel| l.value.map(|v| v.text);
+        assert_eq!(sort_info(label(Some("contentRating"))).as_deref(), Some("PG-13"), "the value line every card wears");
+        assert_eq!(sort_info(label(None)), None, "without value lines, the focused band's label");
+    }
+}
+
+/// The cards a re-list removed, in [`Grid::ghost_keys`] order; one not kept is `None` and is not
+/// drawn. A ghost is never focused, pressed or registered.
+struct GhostSrc<'a> {
+    items: Vec<Option<&'a plx_data::pms::PmsMovie>>,
+    policy: CaptionPolicy,
+    /// The listing's sort key while the grid shows value lines: every ghost then keeps
+    /// its own line, as every card does.
+    sort: Option<&'a str>,
+    today: Option<[i32; 3]>,
+}
+
+impl GhostSrc<'_> {
+    fn item(&self, i: usize) -> Option<&plx_data::pms::PmsMovie> { self.items.get(i).copied().flatten() }
+
+    fn ghost_label(&self, i: usize) -> ui_cards::TileLabel {
+        let Some(item) = self.item(i) else { return Default::default() };
+        match self.sort {
+            Some(key) => crate::registry::sort_info::label(item, key, self.today),
+            None => grid_label(item, &self.policy),
+        }
+    }
+}
+
+impl<H: Host<Elem = u32>> CardSource<H> for GhostSrc<'_> {
+    fn len(&self) -> usize { self.items.len() }
+    fn elem(&self, _i: usize) -> u32 { 0 }
+    fn index_of(&self, _e: &u32) -> Option<usize> { None }
+    fn art(&self, i: usize) -> Art<'_> {
+        self.item(i).map_or(Art::Poster(None), grid_art)
+    }
+    /// The focused card's ghost keeps its caption until the landing steps; with value lines
+    /// every ghost keeps its own.
+    fn label(&self, i: usize) -> ui_cards::TileLabel { self.ghost_label(i) }
+    fn progress(&self, i: usize) -> Option<f32> {
+        self.item(i).filter(|item| item.kind != 3).and_then(|item| item.resume_frac())
+    }
+    fn overlay(&self, p: Painter, i: usize, tile: &Tile, measure: &dyn Measure) {
+        if let Some(item) = self.item(i).filter(|item| item.kind == 3) {
+            plx_ui::widgets::still_overlay(p, &tile_facts::of(item), tile.rect, tile.radius, plx_ui::widgets::StillFooter::Shelf, measure);
+        }
+    }
+    fn loaded(&self, i: usize) -> bool { self.item(i).is_some() }
 }

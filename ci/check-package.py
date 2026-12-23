@@ -5,6 +5,7 @@ The registry reads metadata straight out of the .ipk (webosbrew's repogen/ipk_fi
 Package/Version/Installed-Size from the control file, then appinfo.json), so any disagreement
 between the three places the version is written is a submission failure rather than a warning.
 """
+import functools
 import io
 import json
 import re
@@ -14,9 +15,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mkipk import storage_archive_errors
+from mkipk import (STORE_ACG, STORE_CONTROL_DESCRIPTION, STORE_DESCRIPTION, STORE_HOMEPAGE, STORE_ID,
+                   STORE_MAINTAINER, STORE_VENDOR, storage_archive_errors, store_control)
 import deps  # noqa: E402  — ci/deps.py, the manifest reader (ci/dependencies.json pins the FFmpeg tarball)
 import flavor  # noqa: E402  — ci/flavor.py, which DECIDES a flavour's id and title
+import rust_toolchain  # noqa: E402  — ci/rust_toolchain.py, the Makefile's feature flags, asked rather than restated
 import version_rule  # noqa: E402  — ci/version_rule.py, the shared "next X.Y.Z" arithmetic
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +38,27 @@ def lg_maintainer_address(value: str) -> bool:
     return re.fullmatch(r"[^<>]+ <[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}>", value) is not None
 
 
+@functools.lru_cache(maxsize=None)
+def _stamp_flag_table() -> "dict[tuple[str, ...], str]":
+    """The cargo flags each shipped configuration's stamp carries, asked of the Makefile.
+
+    Both configurations (dev, and `RELEASE=1`) of every backend the package matrix builds
+    (`rust_toolchain.PACKAGED_BACKENDS`), from `make -s print-playback-config` and nothing else, so a
+    feature the Makefile adds or drops (`play-uri`, `devtools`, ...) moves this table with it. `none`
+    is deliberately absent: the Makefile refuses to link a television binary without a backend, so a
+    stamp that says `none` is not a configuration to grade, it is one to refuse.
+
+    Raises ValueError when make cannot answer, and when two configurations spell the same flags (a stamp
+    could then not tell dev from release, and every gate that grades on it would be grading a guess)."""
+    table: dict[tuple[str, ...], str] = {}
+    for backends in rust_toolchain.PACKAGED_BACKENDS:
+        for release, name in ((False, "dev"), (True, "release")):
+            flags = tuple(rust_toolchain.featflags(ROOT, release=release, backends=backends))
+            if table.setdefault(flags, name) != name:
+                raise ValueError(f"the Makefile gives a dev and a release build the same cargo flags {flags!r}")
+    return table
+
+
 def build_configuration(stamp: str) -> "str | None":
     """Decode `pkg/.build-config` into "dev", "release", or None for anything else.
 
@@ -42,32 +66,44 @@ def build_configuration(stamp: str) -> "str | None":
     silently switched every gate that depends on this off. `RUST_CFG` is `features:$(RUST_FEATFLAGS)`,
     then `+symbols` when SYMBOLS=1, then `+nightly:<date>` when FLAVOR=nightly, then always
     `+tel:<hash>` — and `+profile:tvdev` right after the flags when the local ARM profile is in
-    use (the Makefile's ARM_PROFILE; absent for `release`, so every shipped stamp is unchanged) —
-    so the real stamp for an ordinary dev build is `features:+tel:98c4b7d3` under CI and
-    `features:+profile:tvdev+tel:98c4b7d3` for a plain local build, which equals
-    neither of the two literals this was once written against. It matched when it was
-    written; the telemetry field was added later, and from that day the answer was None for EVERY
-    build this project makes. Nothing failed — the callers print "SKIP — neither shipped
-    configuration" and move on — so the dev-trigger gate, the dev-only-library gate and the
-    reported-version gate all graded nothing on every CI run. Exactly the defect class DEV_WITNESS
-    is commented against, a witness that cannot fail, reached by another route. The release cut
-    carries `SYMBOLS=1`, which adds a THIRD field, so repairing the two literals by hand would have
-    left the release job ungraded anyway.
+    use (the Makefile's ARM_PROFILE; absent for `release`, so every shipped stamp is unchanged).
+    The first version of this matched the whole string against two literals and went blind when
+    the telemetry field was added: from that day the answer was None for EVERY build this project
+    makes. Nothing failed — the callers print "SKIP — neither shipped configuration" and move on — so
+    the dev-trigger gate, the dev-only-library gate and the reported-version gate all graded nothing
+    on every CI run. Exactly the defect class DEV_WITNESS is commented against, a witness that cannot
+    fail, reached by another route. The release cut carries `SYMBOLS=1`, which adds a THIRD field, so
+    repairing the literals by hand would have left the release job ungraded anyway.
+
+    THE FLAG STRINGS THEMSELVES ARE THE MAKEFILE'S, NOT THIS FILE'S. The literals (`""` for dev,
+    `--no-default-features` for release) went stale a second way when the playback backends became
+    explicit features: `RUST_FEATFLAGS` is now `--no-default-features --features play-uri,play-feed`
+    under `RELEASE=1` and `--no-default-features --features play-uri,play-feed,devtools,devtriggers,
+    threadcheck` without it (one backend each under `PLAYBACK_BACKENDS=uri|feed`), so every stamp
+    decoded None again, CI's `nightly` package gate failed with "decoded as None" and the cross-build
+    job's gates SKIPPED. The table is therefore asked of `make print-playback-config` for both
+    configurations of every backend (`_stamp_flag_table`); a bare `--no-default-features`, which is what
+    `PLAYBACK_BACKENDS=none RELEASE=1` writes and the one literal this used to call "release", is now
+    None, as the Makefile's own refusal to link that build says.
 
     Only the FEATURE half is decoded, and matched WHOLE rather than by substring: the "shots"
-    recipe in the Makefile's header is `--no-default-features --features devtriggers`, which a
+    recipe in the Makefile's header is `--no-default-features --features devtriggers,play-feed`, which a
     substring test would grade as a release build and then fail for carrying exactly the surface it
-    asked for. `+tel:`, `+symbols`, `+nightly:` and `+rc:` are all optional so a stamp written by an older
-    Makefile still decodes, and the feature flags are lazy so they cannot swallow a trailing field.
-    `nightly_stamp_date` and `rc_stamp_number` read the `+nightly:` and `+rc:` fields' VALUES
-    separately — this function only has to not choke on their presence.
+    asked for. `+symbols`, `+nightly:`, `+rc:` and `+tel:` are all optional so a stamp written by an older
+    Makefile still decodes its trailing fields, and the feature flags are lazy so they cannot swallow a
+    trailing field. `nightly_stamp_date` and `rc_stamp_number` read the `+nightly:` and `+rc:` fields'
+    VALUES separately — this function only has to not choke on their presence.
+
+    A stamp that is empty or not a stamp at all returns None without asking make, so the pre-build
+    callers (`prepare`, `guard`), which run before anything is built, need neither the Makefile's toolchain
+    nor a `pkg/`.
     """
     fields = re.fullmatch(
-        r"features:(?P<flags>.*?)(?:\+profile:[a-z]+)?(?:\+symbols)?(?:\+nightly:[0-9]{8})?(?:\+rc:[0-9]+)?(?:\+tel:[0-9a-f]+)?",
+        r"features:(?P<flags>.*?)(?:\+profile:[a-z]+)?(?:\+symbols)?(?:\+nightly:[0-9]{8})?(?:\+rc:[0-9]+)?(?:\+store)?(?:\+tel:[0-9a-f]+)?",
         stamp.strip())
     if not fields:
         return None
-    return {"": "dev", "--no-default-features": "release"}.get(fields.group("flags").strip())
+    return _stamp_flag_table().get(tuple(fields.group("flags").split()))
 
 
 def parse_release_line(content: str) -> "tuple[int, int] | None":
@@ -219,10 +255,6 @@ RELEASE_LEGITIMATE_TRIGGER_NAMES = {
     # C shim's private logs; `plxnative-diag.log` is the storage worker's group-readable snapshot.
     "plxnative-events.log", "plxnative-crash.log", "plxnative-stderr.log",
     "plxnative-diag.log",
-    # The remote-key FIFO (`remote.rs`) is a shipped PRODUCTION feature, not a dev trigger, even
-    # though `DIAG` also lists it (so that its presence does not suppress the who's-watching
-    # picker the way an actual trigger file would).
-    "plxnative-remote",
     # `ui/rec.rs:65`'s erasure list — a STABLE/nightly install deletes these leftovers from a
     # devtriggers install that shared the same system `/tmp` (AGENTS.md: `/tmp` is shared across
     # installs in both jail profiles). Deleting a name is not carrying its trigger surface.
@@ -235,6 +267,10 @@ RELEASE_LEGITIMATE_TRIGGER_NAMES = {
     "plxnative-anim.log",
     # Explicit local playback-diagnostic export; a create-only sink, also in privacy erasure.
     "plxnative-playback.log",
+    # The accessibility read-back (`app/a11y_state.rs`): one rewritten snapshot and its fixed temp
+    # name, both in `dev.rs`'s DIAG (so neither arms a trigger) and in `paths::runtime_file::LOGS`
+    # (so a "delete all my data" erases them). Release code names them for that erasure.
+    "plxnative-a11y.json", "plxnative-a11y.json.tmp",
 }
 
 
@@ -311,7 +347,7 @@ def _selftest() -> int:
     variables that no Python test can otherwise see. `make check` runs it, beside `flavor.py`'s.
     """
     maintainer_cases = {
-        "Gleb Linnik <support@plxnative.com>": True,
+        "Gleb Linnik <support@plyn.tv>": True,
         "Gleb Linnik <GLinnik21@users.noreply.github.com>": True,
         # RFC 5322 permits `+`, but LG's Seller Lounge IPK validator rejects it.
         "Gleb Linnik <23104281+GLinnik21@users.noreply.github.com>": False,
@@ -326,30 +362,66 @@ def _selftest() -> int:
     print(f"check-package: lg_maintainer_address "
           f"{len(maintainer_cases) - maintainer_bad}/{len(maintainer_cases)} cases correct")
 
+    # The stamps below are spelled out LITERALLY as the Makefile writes them (`RUST_CFG`), so a decoder
+    # that is wrong in the same way as the table it reads cannot grade itself correct: the first three
+    # are the shapes CI's ARM jobs actually produced when this decoder (which then knew only the two
+    # flag strings `""` and `--no-default-features`) answered None for every one of them and the
+    # package gates graded nothing. `ci/test_arm_profile.py` closes the same loop against the stamp a
+    # real `make` writes for every backend, so a Makefile change cannot leave these behind unnoticed.
+    dev_both = "--no-default-features --features play-uri,play-feed,devtools,devtriggers,threadcheck"
+    dev_feed = "--no-default-features --features play-feed,devtools,devtriggers,threadcheck"
+    rel_both = "--no-default-features --features play-uri,play-feed"
     cases = {
-        # what the Makefile writes today, per documented configuration
-        "features:+tel:98c4b7d37a4c": "dev",
-        "features:--no-default-features+tel:98c4b7d37a4c": "release",
-        "features:--no-default-features+symbols+tel:98c4b7d37a4c": "release",   # the release cut
-        "features:+symbols+tel:98c4b7d37a4c": "dev",
-        # the local ARM profile (Makefile ARM_PROFILE=tvdev): only a plain dev build ever carries it
-        "features:+profile:tvdev+tel:98c4b7d37a4c": "dev",
-        "features:--no-default-features+profile:tvdev+tel:98c4b7d37a4c": "release",
-        # the nightly cut: RELEASE=1 (so --no-default-features), SYMBOLS=1, and the dated field
-        "features:--no-default-features+symbols+nightly:20260919+tel:98c4b7d37a4c": "release",
-        # a release candidate: the release cut plus the candidate number
-        "features:--no-default-features+symbols+rc:2+tel:98c4b7d37a4c": "release",
-        # older stamps, from before the telemetry and symbols fields existed
-        "features:": "dev",
-        "features:--no-default-features": "release",
+        # a dev build per backend, CI's and a plain local one (the tvdev profile term only a dev build carries)
+        f"features:{dev_both}+tel:98c4b7d37a4c": "dev",
+        f"features:{dev_both}+profile:tvdev+tel:98c4b7d37a4c": "dev",
+        f"features:{dev_both}+symbols+tel:98c4b7d37a4c": "dev",
+        f"features:{dev_feed}+tel:98c4b7d37a4c": "dev",                       # PLAYBACK_BACKENDS=feed
+        "features:--no-default-features --features play-uri,devtools,devtriggers,threadcheck+tel:98c4b7d37a4c": "dev",
+        # the release build per backend, and the cuts built from it
+        f"features:{rel_both}+tel:98c4b7d37a4c": "release",
+        f"features:{rel_both}+symbols+tel:98c4b7d37a4c": "release",           # the release cut
+        f"features:{rel_both}+profile:tvdev+tel:98c4b7d37a4c": "release",
+        f"features:{rel_both}+symbols+nightly:20260919+tel:98c4b7d37a4c": "release",   # the nightly cut
+        f"features:{rel_both}+symbols+rc:2+tel:98c4b7d37a4c": "release",      # a release candidate
+        "features:--no-default-features --features play-feed+tel:98c4b7d37a4c": "release",
+        "features:--no-default-features --features play-feed+store+tel:98c4b7d37a4c": "release",
+        "features:--no-default-features --features play-uri+symbols+tel:98c4b7d37a4c": "release",
+        # no backend is refused by the Makefile at parse time (`PLAYBACK_BACKENDS=none` and a goal that builds), so it is no shipped configuration
+        # either: `none` under RELEASE=1 is a bare `--no-default-features`, the literal this decoder used
+        # to call "release"
+        "features:--no-default-features +tel:98c4b7d37a4c": None,
+        "features:--no-default-features+tel:98c4b7d37a4c": None,
+        "features:--no-default-features+symbols+nightly:20260919+tel:98c4b7d37a4c": None,
+        "features:--no-default-features+symbols+rc:2+tel:98c4b7d37a4c": None,
+        "features:--no-default-features": None,
+        "features:--no-default-features --features devtools,devtriggers,threadcheck+tel:98c4b7d37a4c": None,  # none, dev
+        # stamps no current Makefile writes (the empty flag string was a dev build before the backends
+        # became explicit features): not a configuration anyone can ship now
+        "features:": None,
+        "features:+tel:98c4b7d37a4c": None,
         # configurations that are neither shipped one, and must SAY so rather than be graded
-        "features: --features lab-diagnostics+tel:abc123def456": None,          # LAB=1
-        "features:--no-default-features --features lab-diagnostics+tel:abc123def456": None,
-        "features:--no-default-features --features devtriggers+tel:abc123def456": None,  # shots
+        f"features:{dev_both},lab-diagnostics+tel:abc123def456": None,         # LAB=1
+        f"features:{rel_both},lab-diagnostics+tel:abc123def456": None,         # LAB=1 RELEASE=1
+        "features: --features lab-diagnostics+tel:abc123def456": None,
+        "features:--no-default-features --features devtriggers+tel:abc123def456": None,   # shots
+        "features:--no-default-features --features play-uri,play-feed,devtriggers+tel:abc123def456": None,
+        "features:--no-default-features --features play-uri,play-feed,devtools+tel:abc123def456": None,  # half a dev set
+        "features:--features play-uri,play-feed+tel:abc123def456": None,       # default features left on
         # nothing to read
         "": None,
         "garbage": None,
     }
+    # ...and the same matrix DERIVED from the Makefile for every backend the package matrix builds, so a
+    # new feature word in `RUST_FEATFLAGS` cannot leave this decoder behind a second time. `none` is the
+    # refusal: it must not decode for either configuration.
+    for backend in rust_toolchain.PACKAGED_BACKENDS + ("none",):
+        for release, want in ((False, "dev"), (True, "release")):
+            flags = " ".join(rust_toolchain.featflags(ROOT, release=release, backends=backend))
+            if backend == "none":
+                want = None
+            cases[f"features:{flags}+tel:0123456789ab"] = want
+            cases[f"features:{flags}+symbols+nightly:20260919+tel:0123456789ab"] = want
     bad = 0
     for stamp, want in cases.items():
         got = build_configuration(stamp)
@@ -669,6 +741,16 @@ if len(sys.argv) > 2 and sys.argv[1] == "--print-rc":
     rc = rc_stamp_number(Path(sys.argv[2]).read_text())
     if rc is not None:
         print(rc)
+    sys.exit(0)
+
+# `--print-build-config <stamp>`: the same decode as the packaging gate's, for a caller outside this
+# file. Prints `dev`, `release` or `none` (exit 0 whatever the answer: the caller decides what a build
+# that is neither shipped configuration means). `.github/workflows/build-package.yml` asks it whether
+# `RELEASE=1` took instead of grepping the stamp for `--no-default-features`, which every stamp carries
+# now that the backends are explicit features, and `ci/test_arm_profile.py` feeds it the stamp a real
+# `make` writes for each backend.
+if len(sys.argv) > 2 and sys.argv[1] == "--print-build-config":
+    print(build_configuration(Path(sys.argv[2]).read_text()) or "none")
     sys.exit(0)
 
 # ---- the two release documents -----------------------------------------------------------------
@@ -1073,7 +1155,8 @@ if len(staged) != 1:
         print(f"::error::{f}")
     sys.exit(1)
 PACKAGED_ID = staged[0]
-FLAVOR = next((f for f in flavor.FLAVORS if flavor.app_id(f) == PACKAGED_ID), None)
+IS_STORE = PACKAGED_ID == STORE_ID
+FLAVOR = "store" if IS_STORE else next((f for f in flavor.FLAVORS if flavor.app_id(f) == PACKAGED_ID), None)
 check(FLAVOR is not None, f"the staged id is a known flavour ({PACKAGED_ID})")
 IS_STABLE = FLAVOR == "stable"
 IS_NIGHTLY = FLAVOR == "nightly"
@@ -1096,9 +1179,13 @@ appinfo = json.loads((PAYLOAD / "appinfo.json").read_text())
 # The tracked control file names the STABLE package; the flavoured one is assembled in memory by
 # `mkipk.py` at package time (as `Installed-Size` already was). Grade through the same transform,
 # rather than widening the equality into something that cannot fail.
+if IS_STORE:
+    _raw_ctl = store_control((ROOT / "ipkroot/ctl/control").read_text())
+else:
+    _raw_ctl = flavor.control_for((ROOT / "ipkroot/ctl/control").read_text(), FLAVOR or "stable", _NIGHTLY_DATE)
 control = dict(
     line.split(": ", 1)
-    for line in flavor.control_for((ROOT / "ipkroot/ctl/control").read_text(), FLAVOR or "stable", _NIGHTLY_DATE).splitlines()
+    for line in _raw_ctl.splitlines()
     if ": " in line
 )
 check(appinfo["id"] == PACKAGED_ID,
@@ -1112,6 +1199,23 @@ check(appinfo["id"] == control["Package"],
 if IS_STABLE:
     check(appinfo == json.loads((ROOT / "pkg/appinfo.json").read_text()),
           "the stable package's appinfo.json is the tracked file, unchanged")
+if IS_STORE:
+    check(appinfo.get("title") == "Plyn", f'store appinfo title == "Plyn" (got {appinfo.get("title")!r})')
+    check(appinfo.get("vendor") == STORE_VENDOR,
+          f"store appinfo vendor == {STORE_VENDOR!r} (got {appinfo.get('vendor')!r})")
+    check(appinfo.get("appDescription") == "Native client for Plex",
+          f'store appinfo appDescription == "Native client for Plex" (got {appinfo.get("appDescription")!r})')
+    check(appinfo.get("requiredACG") == STORE_ACG,
+          f"store appinfo requiredACG matches STORE_ACG (got {appinfo.get('requiredACG')!r})")
+    check("requiredPermissions" not in appinfo, "store appinfo omits requiredPermissions")
+    _staged_pkginfo = ROOT / "ipkroot/data/usr/palm/packages" / PACKAGED_ID / "packageinfo.json"
+    if _staged_pkginfo.is_file():
+        _pkginfo = json.loads(_staged_pkginfo.read_text())
+        check(_pkginfo.get("vendor") == STORE_VENDOR,
+              f"store packageinfo vendor == {STORE_VENDOR!r} (got {_pkginfo.get('vendor')!r})")
+        check(_pkginfo.get("requiredACG") == STORE_ACG and _pkginfo.get("requiredACG") == appinfo.get("requiredACG"),
+              "store packageinfo requiredACG aligns with appinfo.json and STORE_ACG")
+        check("requiredPermissions" not in _pkginfo, "store packageinfo omits requiredPermissions")
 check(appinfo["version"] == control["Version"],
       f'appinfo version == control Version ({appinfo["version"]})')
 # Cargo.toml is the FOURTH witness, and the one with a user-visible consequence: the diagnostics
@@ -1258,10 +1362,15 @@ if shipped:
              if distributed != named else ""))
     # ...and a RELEASE build must carry none of the dev-only ones at all, which is the half the
     # subtraction above cannot see.
-    if BUILD == "release":
+    if BUILD == "release" or IS_STORE:
         extra = sorted(shipped & DEV_ONLY_SONAMES)
-        check(not extra, "a RELEASE build ships none of the dev-only libraries"
+        check(not extra, "a RELEASE/STORE build ships none of the dev-only libraries"
                          + (f" (found {', '.join(extra)})" if extra else ""))
+if IS_STORE:
+    check(BUILD == "release",
+          f"the {PACKAGED_ID} package is a RELEASE build stamp (pkg/.build-config decoded as {BUILD!r}) — store requires RELEASE=1")
+    check("play-uri" not in STAMP_TEXT and "play-feed" in STAMP_TEXT,
+          f"the {PACKAGED_ID} package is a play-feed-only build (PLAYBACK_BACKENDS=feed)")
 
 # A dev build carries the /tmp trigger surface. `RELEASE=1` must be on EVERY make invocation, and
 # any make without it deletes the release artifacts at parse time — so this is worth asserting on
@@ -1301,7 +1410,7 @@ check(binary.exists(), f"the staged payload carries the binary ({binary.name})")
 #
 # It must not sit under `if BUILD:` — `BUILD` is `None` for any stamp that is neither shipped
 # configuration, and the Makefile itself documents a third (`RUST_FEATFLAGS="--no-default-features
-# --features devtriggers"`, the on-device screenshot recipe). Nested, that combination would satisfy
+# --features devtriggers,play-feed"`, the on-device screenshot recipe). Nested, that combination would satisfy
 # `release-guard` (RELEASE is non-empty), print "SKIP — neither shipped configuration", and package
 # a dev-trigger binary under the released id on a green run. "This package carries no dev-trigger
 # surface" is a property of the BYTES and needs no stamp to grade.
@@ -1325,16 +1434,35 @@ if binary.exists():
           "the packaged binary carries a GNU build id (-Wl,--build-id=sha1 is still on the link)")
     DEV_CATALOG = dev_trigger_catalog()
     dev_hits = sorted(name for name in DEV_CATALOG if _catalog_name_in_binary(name, blob))
-    if IS_STABLE or IS_NIGHTLY:
-        # Nightly joins stable here rather than getting a branch of its own: it is a THIRD id a
-        # stranger's television installs, and the Makefile's release-guard already refuses to
-        # BUILD it without RELEASE=1 — this is the same rule graded on the bytes, for the reason
-        # `release-guard`'s own comment gives (a reviewer reaching for a documented hatch and
-        # forgetting is exactly the failure a bytes-level gate survives).
+    if IS_STABLE or IS_NIGHTLY or IS_STORE:
+        # Nightly and store join stable here rather than getting a branch of their own: users install
+        # them unattended on a television, and the Makefile's release-guard already refuses to BUILD
+        # them without RELEASE=1.
         check(not dev_hits,
               f"the {PACKAGED_ID} package carries no dev-trigger surface — that id is installed "
               "beside the app users get, on a television, unattended"
               + (f" (found {', '.join(dev_hits)})" if dev_hits else ""))
+    STORE_SYMBOLS = (b"plyn_store", b"pay.plyn.tv", b"plyn.tv/go", b"tv.plyn.webos", b"plyn.store.v1", b"plyn-roots.pem")
+    if not IS_STORE:
+        store_hits = [s.decode() for s in STORE_SYMBOLS if s in blob]
+        check(not store_hits,
+              f"the {PACKAGED_ID} binary carries zero store symbols"
+              + (f" (found {', '.join(store_hits)})" if store_hits else ""))
+    # Internal-only LS2 probe (`com.webos.applicationManager/getForegroundAppInfo`) is gated on
+    # `devtriggers`; assert it is absent from every RELEASE / unattended build.
+    RELEASE_FORBIDDEN_LS2 = (b"getForegroundAppInfo",)
+    if BUILD == "release" or IS_STABLE or IS_NIGHTLY or IS_STORE:
+        ls2_hits = [s.decode() for s in RELEASE_FORBIDDEN_LS2 if s in blob]
+        check(not ls2_hits,
+              f"the {PACKAGED_ID} binary carries no dev-only LS2 probe URIs"
+              + (f" (found {', '.join(ls2_hits)})" if ls2_hits else ""))
+    # Store builds (`tv.plyn.webos`) must not carry Homebrew Channel / root jailer repair surfaces.
+    STORE_FORBIDDEN_STRINGS = (b"org.webosbrew", b"/usr/bin/jailer")
+    if IS_STORE:
+        hbc_hits = [s.decode() for s in STORE_FORBIDDEN_STRINGS if s in blob]
+        check(not hbc_hits,
+              f"the {PACKAGED_ID} store binary carries zero Homebrew/root repair strings"
+              + (f" (found {', '.join(hbc_hits)})" if hbc_hits else ""))
     if BUILD == "release":
         check(not dev_hits, "the packaged binary is a RELEASE build (no dev triggers compiled in)"
                             + (f" (found {', '.join(dev_hits)})" if dev_hits else ""))
@@ -1608,6 +1736,13 @@ for f in ("pkg/appfont.ttf", "pkg/appfont-bold.ttf", "pkg/appfont-cjk.ttf", "pkg
           "pkg/appfont-arabic.ttf", "pkg/appfont-arabic-bold.ttf", "pkg/appfont-hebrew.ttf", "pkg/appfont-hebrew-bold.ttf"):
     fam = font_family(ROOT / f)
     check(fam in ALLOWED, f"{f} family={fam!r} is redistributable (allowed: {sorted(ALLOWED)})")
+# The subtitle Font choice's shipped face (SIL OFL 1.1, notices 2.3): the same gate, so a stand-in
+# under a subfont-*.ttf name cannot ship either.
+SUBTITLE_FONTS = {"pkg/subfont-arimo-bold.ttf": "Arimo"}
+for f, want in SUBTITLE_FONTS.items():
+    fam = font_family(ROOT / f)
+    check(fam == want, f"{f} family={fam!r} is the shipped {want!r}")
+check((ROOT / "pkg/OFL-subtitle-fonts.txt").exists(), "pkg/OFL-subtitle-fonts.txt present (the subtitle fonts' licence)")
 # The fallback face, checked for PRESENCE separately: the payload assertion below only runs when
 # an .ipk has been built, and this file is the difference between a Korean library rendering and
 # rendering as tofu. The floor is deliberately crude — a subsetted or truncated stand-in is caught
@@ -1643,7 +1778,8 @@ check("Noto Sans Thai" in _subs_notices and "pkg/fonts/subs" in _subs_notices,
 print("== shipped roots bundle ==")
 # `pkg/le-roots.pem` is a TRUST ANCHOR set, so what it holds is graded by content, not by presence:
 # exactly the four public ISRG roots (SHA-256 of each DER, from letsencrypt.org/certificates), and
-# nothing else — a stray extra root here would widen what a `*.plex.direct` host may chain to.
+# nothing else — a stray extra root here would widen what a `*.plex.direct` host or an Open Watch
+# Party relay may chain to.
 # `rust-modules/net/src/net_roots_tests.rs` pins the same four and verifies a real YR/YE chain.
 import base64 as _b64, hashlib as _hashlib, re as _re
 _LE_ROOTS = {
@@ -1712,11 +1848,15 @@ for loc in staged_locales:
     check(set(staged_loc) == LOCALIZED_KEYS,
           f"staged {loc}/appinfo.json carries exactly {sorted(LOCALIZED_KEYS)} (saw {sorted(staged_loc)})")
     # THE flavour assertion, and the only one that can fail for the debug package alone: a localized
-    # descriptor overrides the top-level one, so a tile reading `PlxNative debug` in English and
-    # `PlxNative` in Korean is two installs that cannot be told apart on a Korean set.
+    # descriptor overrides the top-level one, so a tile reading `Plyn debug` in English and
+    # `Plyn` in Korean is two installs that cannot be told apart on a Korean set.
     check(staged_loc.get("title") == appinfo["title"],
           f'staged {loc}/appinfo.json title == the staged top-level title ({appinfo["title"]!r})')
-    if loc in tracked_locales:
+    if IS_STORE:
+        check(staged_loc.get("appDescription") == STORE_DESCRIPTION
+              and staged_loc.get("appDescription") == appinfo.get("appDescription"),
+              f'staged {loc}/appinfo.json appDescription matches Store description ({STORE_DESCRIPTION!r})')
+    elif loc in tracked_locales:
         tracked_loc = json.loads((ROOT / "pkg/resources" / loc / "appinfo.json").read_text(encoding="utf-8"))
         check(staged_loc.get("appDescription") == tracked_loc.get("appDescription"),
               f"staged {loc}/appinfo.json appDescription is the tracked translation, unchanged")
@@ -1736,18 +1876,46 @@ expected = {
     # `*.plex.direct` server whose certificate chains to a 2025 Let's Encrypt root is unreachable on
     # a 2020 firmware, silently — the fallback just never engages.
     "le-roots.pem",
+    # The subtitle Font choice's shipped face with its licence, and the Subtitle style page's sample
+    # scenes: without them Arimo silently draws as Inter and the page shows its plain ground.
+    "subfont-arimo-bold.ttf", "OFL-subtitle-fonts.txt", "subscene-day.jpg", "subscene-night.jpg", "subscene-dusk.jpg",
     "THIRD-PARTY-NOTICES.md", "LICENSE", "LICENSING.md", "TRADEMARKS.md", *NEEDED_LICENCES,
 }
+if IS_STORE:
+    expected.add("plyn-roots.pem")
 data_blob = None
+ctl_blob = None
 if built:
     archive = built[0].read_bytes()
     offset = 8
     while offset + 60 <= len(archive):
         header = archive[offset:offset + 60]
         size = int(header[48:58].decode("latin-1").strip() or 0)
-        if header[:16].decode("latin-1").strip() == "data.tar.gz":
+        member_name = header[:16].decode("latin-1").strip()
+        if member_name == "data.tar.gz":
             data_blob = archive[offset + 60:offset + 60 + size]
+        elif member_name == "control.tar.gz":
+            ctl_blob = archive[offset + 60:offset + 60 + size]
         offset += 60 + size + size % 2
+if IS_STORE and ctl_blob is not None:
+    import tarfile
+    with tarfile.open(fileobj=io.BytesIO(ctl_blob), mode="r:gz") as t:
+        ctl_member = next((m for m in t.getmembers() if m.isfile() and m.name.lstrip("./") == "control"), None)
+        check(ctl_member is not None, "store control.tar.gz carries control")
+        if ctl_member is not None:
+            pkg_ctl = dict(
+                line.split(": ", 1)
+                for line in t.extractfile(ctl_member).read().decode("utf-8").splitlines()
+                if ": " in line
+            )
+            check(pkg_ctl.get("Package") == STORE_ID,
+                  f"store control Package == {STORE_ID!r} (got {pkg_ctl.get('Package')!r})")
+            check(pkg_ctl.get("Maintainer") == STORE_MAINTAINER,
+                  f"store control Maintainer == {STORE_MAINTAINER!r} (got {pkg_ctl.get('Maintainer')!r})")
+            check(pkg_ctl.get("Homepage") == STORE_HOMEPAGE,
+                  f"store control Homepage == {STORE_HOMEPAGE!r} (got {pkg_ctl.get('Homepage')!r})")
+            check(pkg_ctl.get("Description") == STORE_CONTROL_DESCRIPTION,
+                  f"store control Description == {STORE_CONTROL_DESCRIPTION!r} (got {pkg_ctl.get('Description')!r})")
 if data_blob is not None:
     import tarfile
     errors = storage_archive_errors(data_blob, appinfo["id"])
@@ -1759,9 +1927,27 @@ if data_blob is not None:
         paths = {m.name.lstrip("./") for m in members}
         owners = {(m.uname, m.gname) for m in members}
         shipped_roots = [t.extractfile(m).read() for m in members if Path(m.name).name == "le-roots.pem"]
+        shipped_plyn_roots = [t.extractfile(m).read() for m in members if Path(m.name).name == "plyn-roots.pem"]
+        shipped_storage_helper = [t.extractfile(m).read() for m in members if Path(m.name).name == "plxnative-storage"]
         _shipped_subs = {Path(m.name).name: t.extractfile(m).read() for m in members
                          if Path(m.name).parent.as_posix().endswith("/fonts/subs")}
     check(expected <= names, f"payload carries all {len(expected)} app files")
+    _plyn_roots_pem = ROOT / "pkg/plyn-roots.pem"
+    if IS_STORE:
+        check(not (DEV_ONLY_SONAMES & names),
+              "store ipk carries none of the dev-only libraries"
+              + (f" (found {', '.join(sorted(DEV_ONLY_SONAMES & names))})" if DEV_ONLY_SONAMES & names else ""))
+        check(len(shipped_plyn_roots) == 1 and _plyn_roots_pem.is_file()
+              and _hashlib.sha256(shipped_plyn_roots[0]).hexdigest() == _hashlib.sha256(_plyn_roots_pem.read_bytes()).hexdigest(),
+              "the store ipk's plyn-roots.pem is byte-identical to pkg/plyn-roots.pem (same SHA-256)")
+    else:
+        check("plyn-roots.pem" not in names, "non-store ipk does not package plyn-roots.pem")
+        if shipped_storage_helper:
+            storage_store_hits = [s.decode() for s in (b"plyn_store", b"pay.plyn.tv", b"plyn.tv/go", b"tv.plyn.webos", b"plyn.store.v1", b"plyn-roots.pem")
+                                  if s in shipped_storage_helper[0]]
+            check(not storage_store_hits,
+                  f"the {PACKAGED_ID} storage helper carries zero store symbols"
+                  + (f" (found {', '.join(storage_store_hits)})" if storage_store_hits else ""))
     # The subtitle faces sit in fonts/subs/ of the app directory, and every one the manifest names
     # must be there byte for byte: libass finds a script's face by family name, so a missing one is
     # tofu on the television and nothing else notices.
@@ -1821,8 +2007,8 @@ if data_blob is not None:
     has_lab = "lab.json" in names
     check(not has_lab or LAB,
           "payload carries lab.json only in a LAB=1 build (a live session secret otherwise)")
-    check(not (has_lab and IS_STABLE),
-          "the stable id never carries a lab session file")
+    check(not (has_lab and (IS_STABLE or IS_STORE)),
+          "the stable and store ids never carry a lab session file")
     # A recording (restructure spec §5.3, `ui/rec.rs`) is the household's every keypress and every
     # server answer; it lives in the runtime root's plxnative-recordings/ and nothing stages it — but a
     # package that carried one would look completely normal, so the absence is asserted.

@@ -76,14 +76,13 @@
 use crate::plex::{CredentialPolicy, Origin, Scheme, ResolvePin};
 pub use plx_net::net::StreamEnd;
 
-/// The verb. Three, because three is what the Plex control plane uses: reads, the body-less
-/// `PUT /library/parts/{id}` that selects a track server-side, and the POSTs whose params ride the
-/// query string (`/:/timeline`, `/playQueues`).
+/// The Plex control-plane verbs. Parameters ride the query string; media deletion has no body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
     Put,
     Post,
+    Delete,
 }
 
 impl Method {
@@ -93,6 +92,7 @@ impl Method {
             Method::Get => "GET",
             Method::Put => "PUT",
             Method::Post => "POST",
+            Method::Delete => "DELETE",
         }
     }
 }
@@ -119,9 +119,11 @@ pub struct Reply {
 pub enum RequestOutcome {
     Response(Reply),
     Deadline,
-    /// Nothing answered. Carries libcurl's [`plx_net::net::RequestFailure`] when the TLS transport
-    /// ran and produced one; `None` from the plaintext transport and from a request refused
-    /// before any transport ran.
+    /// Nothing answered, or the response was aborted before completing. Carries
+    /// [`plx_net::net::RequestFailure`] when the TLS transport produced one or when either
+    /// transport aborted a response that exceeded its body ceiling (`failure.too_large()`);
+    /// `None` for other plaintext transport failures and for a request refused before any
+    /// transport ran.
     Transport(Option<plx_net::net::RequestFailure>),
 }
 
@@ -130,6 +132,35 @@ impl RequestOutcome {
         match self {
             Self::Response(reply) => Some(reply),
             Self::Deadline | Self::Transport(_) => None,
+        }
+    }
+}
+
+/// Outcome of [`post_body_cancellable_if`], preserving pre-send refusal vs explicit cancellation
+/// vs an ambiguous mid-transfer failure vs a completed HTTP reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PostIfOutcome {
+    Response(Reply),
+    PreSendRefused,
+    Cancelled,
+    Transport,
+}
+
+enum InnerOutcome {
+    Response(Reply),
+    Deadline,
+    PreSendRefused,
+    Cancelled,
+    Transport(Option<plx_net::net::RequestFailure>),
+}
+
+impl InnerOutcome {
+    fn into_request_outcome(self) -> RequestOutcome {
+        match self {
+            Self::Response(reply) => RequestOutcome::Response(reply),
+            Self::Deadline => RequestOutcome::Deadline,
+            Self::PreSendRefused | Self::Cancelled => RequestOutcome::Transport(None),
+            Self::Transport(failure) => RequestOutcome::Transport(failure),
         }
     }
 }
@@ -148,12 +179,30 @@ impl Reply {
 /// failing (`plex/CLAUDE.md`), so this constant is shared rather than spelled per call site.
 pub const ACCEPT_JSON: &str = "Accept: application/json";
 
+/// Response-body memory ceiling for control-plane API and deadline requests (16 MiB).
+pub const MAX_API_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Response-body memory ceiling for bulk PMS catalog reads (64 MiB).
+pub const MAX_BULK_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Response-body memory ceiling for artwork and image fetches (8 MiB).
+pub const MAX_ART_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyPolicy {
     Api,
-    Bulk,
+    Bulk { max: usize },
     Probe { max: usize, timeout_s: i32, learn_pin: bool },
     Deadline { at: std::time::Instant },
+}
+
+impl BodyPolicy {
+    /// Every request policy carries a finite response-body ceiling so neither transport can
+    /// allocate without bound on an unexpectedly large or hostile server response.
+    fn max_body(self) -> usize {
+        match self {
+            Self::Api | Self::Deadline { .. } => MAX_API_BODY_BYTES,
+            Self::Bulk { max } | Self::Probe { max, .. } => max,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,11 +240,92 @@ pub fn request(
     headers: &[&str],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Api, pin).response()
+    request_with(origin, path, method, headers, BodyPolicy::Api, None, None, None, pin).response()
 }
 
-/// A PMS request whose response size is content-dependent. Only the TLS arm differs from
-/// [`request`]: it keeps the connect timeout and disables the 25 s whole-transfer deadline.
+/// POST with an explicit request body (`Content-Length` is written from `body.len()`; caller
+/// headers must not include `Content-Length` or `Transfer-Encoding`).
+#[track_caller]
+pub fn post_body(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    body: &[u8],
+    pin: Option<&ResolvePin>,
+) -> Option<Reply> {
+    request_with(
+        origin,
+        path,
+        Method::Post,
+        headers,
+        BodyPolicy::Api,
+        Some(body),
+        None,
+        None,
+        pin,
+    )
+    .response()
+}
+
+/// [`post_body`] that aborts promptly over both plaintext and TLS when `cancel` is set.
+#[track_caller]
+pub fn post_body_cancellable(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    body: &[u8],
+    pin: Option<&ResolvePin>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Reply> {
+    request_with(
+        origin,
+        path,
+        Method::Post,
+        headers,
+        BodyPolicy::Api,
+        Some(body),
+        Some(cancel),
+        None,
+        pin,
+    )
+    .response()
+}
+
+/// [`post_body_cancellable`] that also aborts whenever `still_valid()` returns `false`
+/// (before opening and during stalled transfers over both plaintext and TLS), distinguishing a
+/// guaranteed pre-send refusal from an ambiguous mid-transfer failure and never discarding a
+/// completed HTTP reply.
+#[track_caller]
+pub(crate) fn post_body_cancellable_if(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    body: &[u8],
+    pin: Option<&ResolvePin>,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+) -> PostIfOutcome {
+    match request_with_inner(
+        origin,
+        path,
+        Method::Post,
+        headers,
+        BodyPolicy::Api,
+        Some(body),
+        Some(cancel),
+        Some(still_valid),
+        pin,
+    ) {
+        InnerOutcome::Response(reply) => PostIfOutcome::Response(reply),
+        InnerOutcome::PreSendRefused => PostIfOutcome::PreSendRefused,
+        InnerOutcome::Cancelled => PostIfOutcome::Cancelled,
+        InnerOutcome::Deadline | InnerOutcome::Transport(_) => PostIfOutcome::Transport,
+    }
+}
+
+/// A PMS request whose response size is content-dependent. It raises the response-body ceiling to
+/// [`MAX_BULK_BODY_BYTES`], and on TLS keeps the connect timeout while disabling the 25 s
+/// whole-transfer deadline.
 #[track_caller]
 pub fn request_bulk(
     origin: &Origin,
@@ -204,7 +334,45 @@ pub fn request_bulk(
     headers: &[&str],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Bulk, pin).response()
+    request_bulk_bounded(origin, path, method, headers, MAX_BULK_BODY_BYTES, pin)
+}
+
+/// [`request_bulk`] with an explicit response-body ceiling `max_body` (for example
+/// [`MAX_ART_BODY_BYTES`] on artwork fetches).
+#[track_caller]
+pub fn request_bulk_bounded(
+    origin: &Origin,
+    path: &str,
+    method: Method,
+    headers: &[&str],
+    max_body: usize,
+    pin: Option<&ResolvePin>,
+) -> Option<Reply> {
+    request_bulk_bounded_outcome(origin, path, method, headers, max_body, pin).response()
+}
+
+/// [`request_bulk_bounded`] preserving [`RequestOutcome`] so callers can tell a local body-limit
+/// abort (`RequestFailure::too_large()`) apart from a transient transport failure.
+#[track_caller]
+pub fn request_bulk_bounded_outcome(
+    origin: &Origin,
+    path: &str,
+    method: Method,
+    headers: &[&str],
+    max_body: usize,
+    pin: Option<&ResolvePin>,
+) -> RequestOutcome {
+    request_with(
+        origin,
+        path,
+        method,
+        headers,
+        BodyPolicy::Bulk { max: max_body },
+        None,
+        None,
+        None,
+        pin,
+    )
 }
 
 /// A small control-plane request inside an already-running transaction reserve. Plaintext composes
@@ -228,6 +396,9 @@ pub fn request_until_outcome(
         method,
         headers,
         BodyPolicy::Deadline { at: deadline },
+        None,
+        None,
+        None,
         pin,
     )
 }
@@ -244,9 +415,11 @@ pub fn request_until_outcome(
 /// not encode the address it was persisted with gets no pin, and resolves through DNS exactly as
 /// before.
 ///
-/// `Err` is a transport failure, carrying libcurl's [`plx_net::net::RequestFailure`] when the TLS
-/// arm produced one — the evidence a discovery verdict names per route
-/// (`plex::probe::RouteOutcome::of_failure`). `None` from the plaintext arm, which has no code.
+/// `Err` is a transport failure, carrying [`plx_net::net::RequestFailure`] when the TLS arm
+/// produced one or when either arm aborted a response that exceeded `max_body`
+/// (`failure.too_large()`) — the evidence a discovery verdict names per route
+/// (`plex::probe::RouteOutcome::of_failure`). `None` for other plaintext transport failures,
+/// which have no code.
 #[track_caller]
 pub fn request_probe(
     origin: &Origin,
@@ -301,6 +474,9 @@ fn probe(
             timeout_s,
             learn_pin,
         },
+        None,
+        None,
+        None,
         pin,
     ) {
         RequestOutcome::Response(reply) => Ok(reply),
@@ -311,6 +487,7 @@ fn probe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn request_with(
     origin: &Origin,
@@ -318,8 +495,38 @@ fn request_with(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
     pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
+    request_with_inner(
+        origin,
+        path,
+        method,
+        headers,
+        body_policy,
+        req_body,
+        cancel,
+        still_valid,
+        pin,
+    )
+    .into_request_outcome()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn request_with_inner(
+    origin: &Origin,
+    path: &str,
+    method: Method,
+    headers: &[&str],
+    body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    pin: Option<&ResolvePin>,
+) -> InnerOutcome {
     // This is the single dispatch chokepoint for every PMS/plex.tv REST call, plaintext or TLS
     // (`stream_under` is its streaming twin, with the same guard and credential gate).
     // A frame-thread caller landing here blocks on SO_RCVTIMEO (up to 15s) with the HUD frozen; the
@@ -336,13 +543,38 @@ fn request_with(
     // line, and the per-(label, site) dedupe keeps one report per caller.
     let _guard =
         plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("PMS HTTP") });
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return InnerOutcome::Cancelled;
+    }
+    if still_valid.is_some_and(|f| !f()) {
+        return InnerOutcome::PreSendRefused;
+    }
     if !credential_transport_allowed(origin, path, headers) {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::PreSendRefused;
     }
     match origin.scheme() {
         // The plaintext arm dials the literal it is given; a pin belongs to a TLS NAME only.
-        Scheme::Http => plaintext(origin, path, method, headers, body_policy),
-        Scheme::Https => tls(origin, path, method, headers, body_policy, pin),
+        Scheme::Http => plaintext(
+            origin,
+            path,
+            method,
+            headers,
+            body_policy,
+            req_body,
+            cancel,
+            still_valid,
+        ),
+        Scheme::Https => tls(
+            origin,
+            path,
+            method,
+            headers,
+            body_policy,
+            req_body,
+            cancel,
+            still_valid,
+            pin,
+        ),
     }
 }
 
@@ -408,9 +640,46 @@ pub fn stream(
     cancel: &std::sync::atomic::AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> StreamEnd {
-    stream_under(CredentialPolicy::build(), origin, path, headers, pin, idle, cancel, on_bytes)
+    stream_under(
+        CredentialPolicy::build(),
+        origin,
+        path,
+        headers,
+        pin,
+        idle,
+        cancel,
+        on_bytes,
+    )
 }
 
+/// [`stream`] that also polls `still_valid()` before dialling and during progress/checkpoints,
+/// returning [`StreamEnd::Refused`] when it flips `false`.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub(crate) fn stream_if(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    pin: Option<&ResolvePin>,
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> StreamEnd {
+    stream_under_guarded(
+        CredentialPolicy::build(),
+        origin,
+        path,
+        headers,
+        pin,
+        idle,
+        cancel,
+        Some(still_valid),
+        on_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn stream_under(
     policy: CredentialPolicy,
@@ -422,33 +691,79 @@ fn stream_under(
     cancel: &std::sync::atomic::AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> StreamEnd {
+    stream_under_guarded(policy, origin, path, headers, pin, idle, cancel, None, on_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn stream_under_guarded(
+    policy: CredentialPolicy,
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    pin: Option<&ResolvePin>,
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> StreamEnd {
     let _guard =
         plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("PMS HTTP") });
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return StreamEnd::Cancelled;
+    }
+    if still_valid.is_some_and(|f| !f()) {
+        return StreamEnd::Refused;
+    }
     if !credential_transport_allowed_under(policy, origin, path, headers) {
         return StreamEnd::Refused;
     }
     let owned: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
     match origin.scheme() {
-        Scheme::Http => plx_net::stream::http_stream_plain(
-            origin.host(),
-            origin.port(),
-            path,
-            &owned,
-            idle,
-            cancel,
-            on_bytes,
-        ),
-        Scheme::Https => {
-            let (url, resolve) = url_and_resolve(origin, path, pin);
-            plx_net::net::stream_tls(
-                &url,
+        Scheme::Http => match still_valid {
+            Some(valid) => plx_net::stream::http_stream_plain_guarded(
+                origin.host(),
+                origin.port(),
+                path,
                 &owned,
-                plx_net::net::Tls::Ca,
-                resolve.as_deref(),
+                idle,
+                cancel,
+                valid,
+                on_bytes,
+            ),
+            None => plx_net::stream::http_stream_plain(
+                origin.host(),
+                origin.port(),
+                path,
+                &owned,
                 idle,
                 cancel,
                 on_bytes,
-            )
+            ),
+        },
+        Scheme::Https => {
+            let (url, resolve) = url_and_resolve(origin, path, pin);
+            match still_valid {
+                Some(valid) => plx_net::net::stream_tls_guarded(
+                    &url,
+                    &owned,
+                    plx_net::net::Tls::Ca,
+                    resolve.as_deref(),
+                    idle,
+                    cancel,
+                    valid,
+                    on_bytes,
+                ),
+                None => plx_net::net::stream_tls(
+                    &url,
+                    &owned,
+                    plx_net::net::Tls::Ca,
+                    resolve.as_deref(),
+                    idle,
+                    cancel,
+                    on_bytes,
+                ),
+            }
         }
     }
 }
@@ -492,13 +807,38 @@ fn plaintext_credential_report(
 /// resolved chain and dials either address family, so a plaintext hostname and a plaintext v6
 /// literal are both ordinary here — which is why `auth::dial_target` has no shape restriction left
 /// in it at all.
+struct CancelGate<'a> {
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    still_valid: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+impl plx_base::checkpoint::Checkpoint for CancelGate<'_> {
+    fn check(&mut self) -> plx_base::checkpoint::Flow {
+        if self
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            || self.still_valid.is_some_and(|f| !f())
+        {
+            plx_base::checkpoint::Flow::Stop
+        } else {
+            plx_base::checkpoint::Flow::Continue {
+                next_check: Some(std::time::Instant::now() + std::time::Duration::from_millis(250)),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plaintext(
     origin: &Origin,
     path: &str,
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
-) -> RequestOutcome {
+    req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+) -> InnerOutcome {
     // The raw socket takes ONE `extra` blob, CRLF-terminated per line and CRLF-terminated at the
     // end — it is spliced straight into the request head, after `net::headers` has checked it. Control-plane is one-shot: send
     // `Connection: close` so PMS does not wait for a second request on an fd we are about to
@@ -520,10 +860,10 @@ fn plaintext(
         s
     };
     let Ok(host_c) = std::ffi::CString::new(origin.host()) else {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     };
     let Ok(path_c) = std::ffi::CString::new(path) else {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     };
     let extra_c = std::ffi::CString::new(extra).ok();
     let extra_ptr = extra_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
@@ -547,7 +887,7 @@ fn plaintext(
         ),
         BodyPolicy::Deadline { at } => {
             if std::time::Instant::now() >= at {
-                return RequestOutcome::Deadline;
+                return InnerOutcome::Deadline;
             }
             let (effective, owner) = deadline_liveness
                 .map_or((at, DeadlineOwner::Caller), |liveness| {
@@ -570,8 +910,8 @@ fn plaintext(
                 }
                 Err(plx_net::stream::HttpOpenError::Deadline) => {
                     return match owner {
-                        DeadlineOwner::Caller => RequestOutcome::Deadline,
-                        DeadlineOwner::Liveness => RequestOutcome::Transport(None),
+                        DeadlineOwner::Caller => InnerOutcome::Deadline,
+                        DeadlineOwner::Liveness => InnerOutcome::Transport(None),
                     };
                 }
                 // `Stopped` cannot occur: this request has no checkpoint.
@@ -580,18 +920,53 @@ fn plaintext(
                     | plx_net::stream::HttpOpenError::Stopped
                     | plx_net::stream::HttpOpenError::Transport,
                 ) => {
-                    return RequestOutcome::Transport(None);
+                    return InnerOutcome::Transport(None);
                 }
             }
         }
-        _ => plx_net::stream::http_open(
-            &mut *hs,
-            host_c.as_ptr(),
-            origin.port(),
-            path_c.as_ptr(),
-            extra_ptr,
-            method.as_str(),
-        ),
+        _ => {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return InnerOutcome::Cancelled;
+            }
+            if still_valid.is_some_and(|f| !f()) {
+                return InnerOutcome::PreSendRefused;
+            }
+            match (req_body, cancel.is_some() || still_valid.is_some()) {
+                (Some(payload), true) => {
+                    let mut gate = CancelGate {
+                        cancel,
+                        still_valid,
+                    };
+                    plx_net::stream::http_open_with_body_checkpoint(
+                        &mut *hs,
+                        host_c.as_ptr(),
+                        origin.port(),
+                        path_c.as_ptr(),
+                        extra_ptr,
+                        method.as_str(),
+                        &mut gate,
+                        payload,
+                    )
+                }
+                (Some(payload), false) => plx_net::stream::http_open_with_body(
+                    &mut *hs,
+                    host_c.as_ptr(),
+                    origin.port(),
+                    path_c.as_ptr(),
+                    extra_ptr,
+                    method.as_str(),
+                    payload,
+                ),
+                (None, _) => plx_net::stream::http_open(
+                    &mut *hs,
+                    host_c.as_ptr(),
+                    origin.port(),
+                    path_c.as_ptr(),
+                    extra_ptr,
+                    method.as_str(),
+                ),
+            }
+        }
     };
     if opened == 0 && matches!(body_policy, BodyPolicy::Deadline { .. }) {
         // A complete response head is transport progress. Preserve the caller's reserve instant,
@@ -615,20 +990,15 @@ fn plaintext(
     let mut recv_err = false;
     let mut overflowed = false;
     let mut deadline_failure = None;
+    let max_body = body_policy.max_body();
     if opened == 0 {
         let mut chunk = vec![0u8; 65536];
         loop {
-            // Read at most one byte past a ceiling. That one-byte lookahead distinguishes an
+            // Read at most one byte past the ceiling. That one-byte lookahead distinguishes an
             // exactly-full body followed by EOF from a body that is actually too large, without
             // ever extending `body` past the cap.
-            let room = match body_policy {
-                BodyPolicy::Probe { max, .. } => max.saturating_sub(body.len()),
-                BodyPolicy::Api | BodyPolicy::Bulk | BodyPolicy::Deadline { .. } => chunk.len(),
-            };
-            let want = match body_policy {
-                BodyPolicy::Probe { .. } => chunk.len().min(room.saturating_add(1)),
-                BodyPolicy::Api | BodyPolicy::Bulk | BodyPolicy::Deadline { .. } => chunk.len(),
-            };
+            let room = max_body.saturating_sub(body.len());
+            let want = chunk.len().min(room.saturating_add(1));
             let (n, read_deadline_owner) = match body_policy {
                 BodyPolicy::Deadline { at } => {
                     let (effective, owner) = deadline_liveness
@@ -646,21 +1016,46 @@ fn plaintext(
                         Some(owner),
                     )
                 }
-                _ => (
-                    plx_net::stream::http_read(&mut *hs, chunk.as_mut_ptr(), want as i32),
-                    None,
-                ),
+                _ => {
+                    if cancel.is_some() || still_valid.is_some() {
+                        let mut gate = CancelGate {
+                            cancel,
+                            still_valid,
+                        };
+                        (
+                            plx_net::stream::http_read_until(
+                                &mut *hs,
+                                chunk.as_mut_ptr(),
+                                want as i32,
+                                None,
+                                &mut gate,
+                            ),
+                            None,
+                        )
+                    } else {
+                        (
+                            plx_net::stream::http_read(&mut *hs, chunk.as_mut_ptr(), want as i32),
+                            None,
+                        )
+                    }
+                }
             };
             if n < 0 {
                 recv_err = true;
-                if matches!(body_policy, BodyPolicy::Deadline { .. }) {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                    deadline_failure = Some(InnerOutcome::Cancelled);
+                } else if still_valid.is_some_and(|f| !f())
+                    || n == plx_net::stream::HTTP_READ_STOPPED
+                {
+                    deadline_failure = Some(InnerOutcome::Transport(None));
+                } else if matches!(body_policy, BodyPolicy::Deadline { .. }) {
                     deadline_failure = Some(if n == plx_net::stream::HTTP_READ_DEADLINE {
                         match read_deadline_owner.unwrap_or(DeadlineOwner::Caller) {
-                            DeadlineOwner::Caller => RequestOutcome::Deadline,
-                            DeadlineOwner::Liveness => RequestOutcome::Transport(None),
+                            DeadlineOwner::Caller => InnerOutcome::Deadline,
+                            DeadlineOwner::Liveness => InnerOutcome::Transport(None),
                         }
                     } else {
-                        RequestOutcome::Transport(None)
+                        InnerOutcome::Transport(None)
                     });
                 }
                 break;
@@ -668,7 +1063,7 @@ fn plaintext(
             if n == 0 {
                 break;
             }
-            if matches!(body_policy, BodyPolicy::Probe { .. }) && n as usize > room {
+            if n as usize > room {
                 overflowed = true;
                 break;
             }
@@ -691,24 +1086,35 @@ fn plaintext(
         return failure;
     }
     if overflowed {
-        plx_base::eventlog::log("http: response exceeded body limit");
-        return RequestOutcome::Transport(None);
+        plx_base::eventlog::log(&format!(
+            "http: response exceeded {} byte body limit",
+            max_body
+        ));
+        return InnerOutcome::Transport(Some(plx_net::net::RequestFailure {
+            cause: plx_net::net::RequestError::Transport,
+            status: u16::try_from(status).ok().filter(|s| (200..=599).contains(s)),
+            body_limit: Some(max_body),
+            curl_rc: None,
+            verify: None,
+        }));
     }
     if matches!(body_policy, BodyPolicy::Deadline { .. })
         && opened == 0
         && content_length >= 0
         && (body.len() as i64) < content_length
     {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     }
     // A status of 0 is not something a server sent — it is what `http_open`'s parser leaves when
     // the connection never produced an `HTTP/1.x NNN` line at all, i.e. a transport failure. It
     // must not reach a caller as a "response", because `classify` would read it as `Unreachable`
     // by luck rather than by decision, and `Reply::ok` would read it as a refusal.
-    if status == 0 {
-        RequestOutcome::Transport(None)
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        InnerOutcome::Cancelled
+    } else if status == 0 {
+        InnerOutcome::Transport(None)
     } else {
-        RequestOutcome::Response(Reply { status, body, peer_pin: None })
+        InnerOutcome::Response(Reply { status, body, peer_pin: None })
     }
 }
 
@@ -728,6 +1134,7 @@ fn plaintext(
 /// consulted — the whole of offline mode, from this layer's point of view. A pin for a DIFFERENT
 /// host than this origin's is ignored: the entry is keyed on the URL's own host, and curl would
 /// simply never match it, but refusing to send it keeps the log honest.
+#[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn tls(
     origin: &Origin,
@@ -735,21 +1142,25 @@ fn tls(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
     pin: Option<&ResolvePin>,
-) -> RequestOutcome {
+) -> InnerOutcome {
     let (url, resolve) = url_and_resolve(origin, path, pin);
     let owned: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
     // A POST carries a body even when that body is empty — the Plex control plane's POSTs put
     // their params in the query string — while GET and the body-less PUT carry none. `net` turns
     // the second shape into `CURLOPT_CUSTOMREQUEST`.
-    let body: Option<&[u8]> = matches!(method, Method::Post).then_some(&[][..]);
-    let (timeouts, max_body, caller_owns_timeout) = match body_policy {
-        BodyPolicy::Api => (plx_net::net::API, None, false),
-        BodyPolicy::Bulk => (plx_net::net::BULK, None, false),
+    let body: Option<&[u8]> = req_body.or_else(|| matches!(method, Method::Post).then_some(&[][..]));
+    let max_body = Some(body_policy.max_body());
+    let (timeouts, caller_owns_timeout) = match body_policy {
+        BodyPolicy::Api => (plx_net::net::API, false),
+        BodyPolicy::Bulk { .. } => (plx_net::net::BULK, false),
         BodyPolicy::Deadline { at } => {
             let now = std::time::Instant::now();
             if now >= at {
-                return RequestOutcome::Deadline;
+                return InnerOutcome::Deadline;
             }
             let remaining = at.saturating_duration_since(now);
             let reserve_us = remaining.as_micros();
@@ -778,11 +1189,10 @@ fn tls(
                     low_speed_bps: 0,
                     low_speed_s: 0,
                 },
-                None,
                 caller_owns_timeout,
             )
         }
-        BodyPolicy::Probe { max, timeout_s, .. } => (
+        BodyPolicy::Probe { timeout_s, .. } => (
             plx_net::net::Timeouts {
                 connect_s: timeout_s as _,
                 total_s: timeout_s as _,
@@ -790,13 +1200,58 @@ fn tls(
                 low_speed_bps: 0,
                 low_speed_s: 0,
             },
-            Some(max),
             false,
         ),
     };
     // PMS redirects are responses, never instructions: the path already carries a token. Keeping
     // `FOLLOWLOCATION` off also makes the TLS arm's 3xx semantics match the plaintext arm.
     let learn_pin = matches!(body_policy, BodyPolicy::Probe { learn_pin: true, .. });
+    if let Some(cancel_flag) = cancel {
+        return match still_valid {
+            Some(valid) => match plx_net::net::request_cancellable_guarded(
+                &url,
+                &owned,
+                method.as_str(),
+                body,
+                timeouts,
+                false,
+                max_body,
+                resolve.as_deref(),
+                cancel_flag,
+                valid,
+            ) {
+                plx_net::net::GuardedRequestOutcome::Response(r) => InnerOutcome::Response(Reply {
+                    status: r.status as i32,
+                    body: r.body,
+                    peer_pin: r.peer_pin,
+                }),
+                plx_net::net::GuardedRequestOutcome::PreSendRefused => InnerOutcome::PreSendRefused,
+                plx_net::net::GuardedRequestOutcome::Cancelled => InnerOutcome::Cancelled,
+                plx_net::net::GuardedRequestOutcome::Failed => InnerOutcome::Transport(None),
+            },
+            None => match plx_net::net::request_cancellable(
+                &url,
+                &owned,
+                method.as_str(),
+                body,
+                timeouts,
+                false,
+                max_body,
+                resolve.as_deref(),
+                cancel_flag,
+            ) {
+                Some(r) => InnerOutcome::Response(Reply {
+                    status: r.status as i32,
+                    body: r.body,
+                    peer_pin: r.peer_pin,
+                }),
+                None if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
+                    InnerOutcome::Cancelled
+                }
+                None => InnerOutcome::Transport(None),
+            },
+        };
+    }
     match plx_net::net::request_result_evidence(
         &url,
         &owned,
@@ -808,32 +1263,22 @@ fn tls(
         resolve.as_deref(),
         learn_pin,
     ) {
-        Ok(r) => RequestOutcome::Response(Reply {
+        Ok(r) => InnerOutcome::Response(Reply {
             status: r.status as i32,
             body: r.body,
             peer_pin: r.peer_pin,
         }),
         Err(failure) if failure.cause == plx_net::net::RequestError::TimedOut && caller_owns_timeout => {
-            RequestOutcome::Deadline
+            InnerOutcome::Deadline
         }
-        Err(failure) => RequestOutcome::Transport(Some(failure)),
+        Err(failure) => InnerOutcome::Transport(Some(failure)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn cross(deadline: std::time::Instant) {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if !left.is_zero() {
-            std::thread::sleep(left + std::time::Duration::from_millis(10));
-        }
-        assert!(
-            std::time::Instant::now() >= deadline,
-            "the fixture did not cross its deadline"
-        );
-    }
+    use plx_base::testnet::{self, CLIENT_WAIT, LOOPBACK_DEADLINE};
 
     /// What a frame-thread PMS request panics with (host tests), run inside a `FrameScope`.
     fn refused_message(call: impl FnOnce() + std::panic::UnwindSafe) -> String {
@@ -893,7 +1338,10 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                // Bounded: an assertion that fails before `stop` is set must not leave this scope
+                // joining a poller that never ends.
+                let until = std::time::Instant::now() + CLIENT_WAIT;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
                     match srv.accept() {
                         Ok(_) => {
                             accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -939,7 +1387,10 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                // Bounded: an assertion that fails before `stop` is set must not leave this scope
+                // joining a poller that never ends.
+                let until = std::time::Instant::now() + CLIENT_WAIT;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
                     match srv.accept() {
                         Ok(_) => {
                             accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1008,6 +1459,7 @@ mod tests {
         assert_eq!(Method::Get.as_str(), "GET");
         assert_eq!(Method::Put.as_str(), "PUT");
         assert_eq!(Method::Post.as_str(), "POST");
+        assert_eq!(Method::Delete.as_str(), "DELETE");
     }
 
     /// **A `Reply` is a response, not a success.** The fold every caller used to inherit from
@@ -1039,13 +1491,11 @@ mod tests {
         use std::io::{Read, Write};
         let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = srv.local_addr().expect("address").port();
-        let h = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = srv.accept() {
-                // Drain the request so the client's send() completes; it arrives in one write.
-                let mut req = [0u8; 2048];
-                let _ = s.read(&mut req);
-                let _ = s.write_all(resp);
-            }
+        let h = testnet::serve_once(srv, CLIENT_WAIT, move |mut s| {
+            // Drain the request so the client's send() completes; it arrives in one write.
+            let mut req = [0u8; 2048];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(resp);
         });
         (port, h)
     }
@@ -1060,15 +1510,13 @@ mod tests {
         let capture = |headers: &'static [&'static str]| -> String {
             let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let port = srv.local_addr().expect("address").port();
-            let h = std::thread::spawn(move || {
+            let h = testnet::serve_once(srv, CLIENT_WAIT, move |mut s| {
                 let mut req = Vec::new();
-                if let Ok((mut s, _)) = srv.accept() {
-                    let mut buf = [0u8; 2048];
-                    if let Ok(n) = s.read(&mut buf) {
-                        req.extend_from_slice(&buf[..n]);
-                    }
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = s.read(&mut buf) {
+                    req.extend_from_slice(&buf[..n]);
                 }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 String::from_utf8_lossy(&req).into_owned()
             });
             let got = request(&Origin::http("127.0.0.1", port as i32), "/x", Method::Get, headers, None);
@@ -1216,8 +1664,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("address").port();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut socket| {
             let mut request = [0u8; 1024];
             let n = socket.read(&mut request).expect("request");
             assert!(
@@ -1243,8 +1690,7 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut socket| {
             let mut request = [0u8; 2048];
             let _ = socket.read(&mut request).expect("request");
             socket
@@ -1254,11 +1700,11 @@ mod tests {
                 .expect("response");
         });
         let origin = Origin::http("127.0.0.1", port as i32);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + LOOPBACK_DEADLINE;
 
         let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
         server.join().unwrap();
-        cross(deadline);
+        testnet::cross(deadline);
 
         assert!(matches!(
             outcome,
@@ -1272,8 +1718,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut socket| {
             let mut request = [0u8; 2048];
             let _ = socket.read(&mut request).expect("request");
             let reset = libc::linger {
@@ -1292,11 +1737,11 @@ mod tests {
             assert_eq!(rc, 0, "arm reset-on-close");
         });
         let origin = Origin::http("127.0.0.1", port as i32);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + LOOPBACK_DEADLINE;
 
         let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
         server.join().unwrap();
-        cross(deadline);
+        testnet::cross(deadline);
 
         assert!(matches!(outcome, RequestOutcome::Transport(_)));
     }
@@ -1306,18 +1751,38 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (_silent_peer, _) = listener.accept().expect("accept");
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |_silent_peer| {
             let _ = release_rx.recv();
         });
         let origin = Origin::http("127.0.0.1", port as i32);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        let deadline = std::time::Instant::now() + LOOPBACK_DEADLINE;
 
         let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
         let _ = release_tx.send(());
         server.join().unwrap();
 
         assert!(matches!(outcome, RequestOutcome::Deadline));
+    }
+
+    /// A caller deadline that has already passed is a `Deadline` WITHOUT a dial: `request_with`
+    /// checks the clock before it opens a socket. A test server blocked in `accept()` for such a
+    /// client waits for ever, which hung the whole `make check` twice (a loaded host carried a
+    /// 250 ms deadline past before the client's `connect`), so every server fixture in this crate
+    /// accepts through `plx_base::testnet`'s bounded calls (and the two pin tests' pollers stop at
+    /// `CLIENT_WAIT`); this pins both halves.
+    #[test]
+    fn an_expired_caller_deadline_is_a_deadline_without_dialing_and_a_bounded_accept_says_so() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = Origin::http("127.0.0.1", port as i32);
+
+        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], std::time::Instant::now(), None);
+
+        assert!(matches!(outcome, RequestOutcome::Deadline), "{outcome:?}");
+        let err = testnet::accept_within(&listener, std::time::Duration::from_millis(50))
+            .expect_err("an expired deadline never dials");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     }
 
     /// One beat of a scripted plaintext stream peer.
@@ -1331,8 +1796,7 @@ mod tests {
     /// the request head it saw.
     fn serve_stream(listener: std::net::TcpListener, script: Vec<Beat>) -> std::thread::JoinHandle<String> {
         use std::io::{Read, Write};
-        std::thread::spawn(move || {
-            let (mut sock, _) = plx_base::testnet::accept(&listener).expect("accept");
+        testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
             let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
             let mut head = Vec::new();
             let mut b = [0u8; 1024];
@@ -1477,8 +1941,7 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut sock, _) = plx_base::testnet::accept(&listener).expect("accept");
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
             let mut b = [0u8; 1024];
             let _ = sock.read(&mut b);
             let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope");
@@ -1527,5 +1990,305 @@ mod tests {
             let _ = stream(&origin, "/s", &[], None, std::time::Duration::from_secs(1), &cancel, &mut |_: &[u8]| true);
         });
         assert!(message.starts_with("main-thread block: PMS HTTP at "), "{message}");
+    }
+
+    #[test]
+    fn post_body_writes_raw_payload_and_content_length_over_http_and_https() {
+        use std::io::{Read, Write};
+        let xml = b"<MediaContainer size=\"1\"/>";
+        let expected_len = xml.len();
+
+        // 1. Plaintext HTTP
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = testnet::accept_client(&listener, CLIENT_WAIT);
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(sock.read(&mut b).unwrap(), 1);
+                head.push(b[0]);
+            }
+            let head_str = String::from_utf8_lossy(&head).into_owned();
+            assert!(head_str.contains(&format!("Content-Length: {expected_len}\r\n")), "{head_str:?}");
+            let mut body = vec![0u8; expected_len];
+            sock.read_exact(&mut body).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            (head_str, body)
+        });
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let reply = post_body(
+            &origin,
+            "/player/proxy/response?commandID=42",
+            &["Content-Type: text/xml; charset=utf-8"],
+            xml,
+            None,
+        )
+        .expect("plaintext post_body reply");
+        assert_eq!(reply.status, 200);
+        let (head, rx_body) = server.join().unwrap();
+        assert!(head.starts_with("POST /player/proxy/response?commandID=42 HTTP/1.1\r\n"), "{head:?}");
+        assert!(head.contains("Content-Type: text/xml; charset=utf-8\r\n"), "{head:?}");
+        assert_eq!(rx_body, xml);
+
+        // 2. HTTPS via libcurl
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "http-post-body");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/response", plx_net::net::Reply::status(200))],
+        );
+        let https = Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+        let reply = post_body(
+            &https,
+            "/player/proxy/response?commandID=99",
+            &["Content-Type: text/xml; charset=utf-8"],
+            xml,
+            None,
+        )
+        .expect("https post_body reply");
+        assert_eq!(reply.status, 200);
+        let recorded = obs.requests.lock().unwrap();
+        let raw = String::from_utf8_lossy(&recorded[0]);
+        assert!(raw.starts_with("POST /player/proxy/response?commandID=99 HTTP/1.1\r\n"), "{raw:?}");
+        assert!(raw.to_ascii_lowercase().contains("content-type: text/xml; charset=utf-8"), "{raw:?}");
+        assert!(raw.ends_with(std::str::from_utf8(xml).unwrap()), "{raw:?}");
+    }
+
+    #[test]
+    fn stream_completes_204_no_content_cleanly_on_both_http_and_https() {
+        use std::io::{Read, Write};
+        // 1. Plaintext keep-alive 204
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = testnet::accept_client(&listener, CLIENT_WAIT);
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if sock.read(&mut b).unwrap_or(0) == 0 { break; }
+                head.push(b[0]);
+            }
+            let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+            let _ = sock.flush();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let mut got = Vec::new();
+        let started = std::time::Instant::now();
+        let end = stream_under(
+            CredentialPolicy::HttpsOnly,
+            &origin,
+            "/player/proxy/poll",
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+            &cancel,
+            &mut |chunk| {
+                got.extend_from_slice(chunk);
+                true
+            },
+        );
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert_eq!(end, StreamEnd::Closed);
+        assert!(got.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // 2. HTTPS 204
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots = plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "http-stream-204");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/poll", plx_net::net::Reply::status(204))],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
+        let https = Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap();
+        let mut got_tls = Vec::new();
+        let end_tls = stream_under(
+            CredentialPolicy::HttpsOnly,
+            &https,
+            "/player/proxy/poll",
+            &[],
+            Some(&pin),
+            std::time::Duration::from_secs(10),
+            &cancel,
+            &mut |chunk| {
+                got_tls.extend_from_slice(chunk);
+                true
+            },
+        );
+        assert_eq!(end_tls, StreamEnd::Closed);
+        assert!(got_tls.is_empty());
+    }
+
+    fn serve_streaming_body(total_bytes: usize) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
+            let mut req = [0u8; 2048];
+            let _ = sock.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_bytes}\r\nConnection: close\r\n\r\n"
+            );
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let chunk = [b'x'; 65536];
+            let mut remaining = total_bytes;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if sock.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn oversized_api_plaintext_response_fails_closed() {
+        let (port, server) = serve_streaming_body(MAX_API_BODY_BYTES + 1);
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let reply = request(&origin, "/api", Method::Get, &[], None);
+        server.join().unwrap();
+        assert!(reply.is_none(), "oversized API plaintext response must fail closed");
+    }
+
+    #[test]
+    fn oversized_deadline_plaintext_response_fails_closed_with_too_large_failure() {
+        let (port, server) = serve_streaming_body(MAX_API_BODY_BYTES + 1);
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
+        server.join().unwrap();
+        match outcome {
+            RequestOutcome::Transport(Some(failure)) => {
+                assert!(failure.too_large(), "expected too_large failure: {failure:?}");
+                assert_eq!(failure.body_limit, Some(MAX_API_BODY_BYTES));
+                assert_eq!(failure.status, Some(200));
+            }
+            other => panic!("expected Transport(Some(too_large)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_api_tls_response_fails_closed_with_too_large_failure() {
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "http-oversized-api-tls");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/api", plx_net::net::Reply::ok(vec![b'a'; MAX_API_BODY_BYTES + 1]))],
+        );
+        let https = Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+
+        let reply = request(&https, "/api", Method::Get, &[], None);
+        assert!(reply.is_none(), "oversized API TLS response must fail closed");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = request_until_outcome(&https, "/api", Method::Get, &[], deadline, None);
+        match outcome {
+            RequestOutcome::Transport(Some(failure)) => {
+                assert!(failure.too_large(), "expected too_large failure: {failure:?}");
+                assert_eq!(failure.body_limit, Some(MAX_API_BODY_BYTES));
+                assert_eq!(failure.status, Some(200));
+            }
+            other => panic!("expected Transport(Some(too_large)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_bulk_bounded_enforces_exact_boundary_over_plaintext_and_tls() {
+        let cap = 4096;
+
+        // 1. Plaintext exact boundary succeeds
+        let (port, server) = serve_streaming_body(cap);
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let reply = request_bulk_bounded(&origin, "/bulk", Method::Get, &[], cap, None)
+            .expect("body at exact ceiling must succeed");
+        server.join().unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.len(), cap);
+
+        // 2. Plaintext one byte over fails closed
+        let (port, server) = serve_streaming_body(cap + 1);
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let reply = request_bulk_bounded(&origin, "/bulk", Method::Get, &[], cap, None);
+        server.join().unwrap();
+        assert!(reply.is_none(), "body one byte over ceiling must fail closed");
+
+        // 3. Plaintext chunked transfer encoding one byte over fails closed
+        let (port, server) = one_shot_server(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n1\r\ne\r\n0\r\n\r\n",
+        );
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let reply = request_bulk_bounded(&origin, "/chunked", Method::Get, &[], 4, None);
+        server.join().unwrap();
+        assert!(reply.is_none(), "chunked body over ceiling must fail closed");
+
+        // 4. TLS exact boundary succeeds, one byte over fails closed
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "http-oversized-bulk-tls");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [
+                ("/exact", plx_net::net::Reply::ok(vec![b'b'; cap])),
+                ("/over", plx_net::net::Reply::ok(vec![b'b'; cap + 1])),
+            ],
+        );
+        let https = Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+
+        let ok = request_bulk_bounded(&https, "/exact", Method::Get, &[], cap, None)
+            .expect("TLS body at exact ceiling must succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body.len(), cap);
+
+        let over = request_bulk_bounded(&https, "/over", Method::Get, &[], cap, None);
+        assert!(over.is_none(), "TLS body one byte over ceiling must fail closed");
+
+        // 5. Verify default policy ceilings are finite and ordered as documented
+        assert_eq!(BodyPolicy::Api.max_body(), MAX_API_BODY_BYTES);
+        assert_eq!(
+            BodyPolicy::Bulk { max: MAX_BULK_BODY_BYTES }.max_body(),
+            MAX_BULK_BODY_BYTES
+        );
+        assert_eq!(
+            BodyPolicy::Bulk { max: MAX_ART_BODY_BYTES }.max_body(),
+            MAX_ART_BODY_BYTES
+        );
+        assert!(MAX_ART_BODY_BYTES < MAX_API_BODY_BYTES);
+        assert!(MAX_API_BODY_BYTES < MAX_BULK_BODY_BYTES);
     }
 }

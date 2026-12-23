@@ -60,8 +60,8 @@ pub(super) enum Resolved {
 /// WORKER: the online poster URL of catalog id `hex`. A disk answer younger than a day is used as
 /// it is; an older one is asked again and kept when plex.tv does not answer.
 pub(super) fn resolve(hex: &str, cache_gen: u64) -> Resolved {
-    let disk = plx_platform::imgcache::classify_baked(URL_NAMESPACE, URL_KIND, hex, "0", 1, 1);
-    let cached = disk.as_ref().and_then(|k| plx_platform::imgcache::read_at(cache_gen, k));
+    let disk = plx_os::imgcache::classify_baked(URL_NAMESPACE, URL_KIND, hex, "0", 1, 1);
+    let cached = disk.as_ref().and_then(|k| plx_os::imgcache::read_at(cache_gen, k));
     let known = cached.as_ref().and_then(|c| String::from_utf8(c.bytes.clone()).ok()).filter(|u| u.starts_with("https://"));
     if let (Some(url), Some(c)) = (&known, &cached) {
         if !c.stale {
@@ -71,7 +71,7 @@ pub(super) fn resolve(hex: &str, cache_gen: u64) -> Resolved {
     match ask(hex) {
         Resolved::Url(url) => {
             if let Some(k) = &disk {
-                plx_platform::imgcache::write_at(cache_gen, k, url.as_bytes());
+                plx_os::imgcache::write_at(cache_gen, k, url.as_bytes());
             }
             Resolved::Url(url)
         }

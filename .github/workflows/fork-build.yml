@@ -6,7 +6,7 @@ name: fork build (debug ipk)
 on:
   workflow_dispatch:
   push:
-    branches: [tv-tweaks]
+    branches: [tv-tweaks, 'merge-upstream-*']
 
 concurrency:
   group: fork-build-${{ github.ref }}
@@ -17,6 +17,10 @@ jobs:
     if: github.repository == 'damanhab/plx-native'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        crates: ["-p plx_screens", "-p plx_ui -p plx_appkit", "-p plx_data -p plx_plex -p plx_media", "-p plxnative-modules"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/host-rust
@@ -24,7 +28,7 @@ jobs:
           sdl: "true"
       - name: Unit tests for the crates this fork changes
         shell: bash
-        run: cd rust-modules && cargo "+$RUST_TOOLCHAIN" test --lib -p plx_ui -p plx_screens -p plx_data -p plx_plex
+        run: cd rust-modules && cargo "+$RUST_TOOLCHAIN" test --lib ${{ matrix.crates }} --no-fail-fast
 
   build:
     if: github.repository == 'damanhab/plx-native'
@@ -49,19 +53,23 @@ jobs:
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            vendor/ffmpeg-prefix
-            vendor/ffmpeg-build
-          key: ffmpeg-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/deps.py', 'ci/dependencies.json') }}
+          path: ~/.cache/plxnative/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/deps.py', 'ci/dependencies.json', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', '.github/actions/webos-ndk/action.yml') }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/libass-prefix
+          key: arm-libass-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-libass.sh', 'ci/build-libass.py', 'ci/dependencies.json', 'ci/deps.py', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', 'ci/patches/libass-0001-grow-font-faces.patch', '.github/actions/webos-ndk/action.yml', 'src/ass.c', 'src/ass_text.c', 'src/ass_fonts.c', 'src/ass_internal.h', 'src/ass_composite.h', 'include/ass.h') }}
 
       - name: Build + package
         env:
           WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
           FLAVOR: debug
         # No on-screen FPS counter (`devtools` off); keep the /tmp test hooks and the thread checker.
+        # The playback backends are features too: a set without them cannot play.
         # Same target dir as the cache: a fresh checkout has no pkg/ for make to think up to date.
         run: |
-          FEAT=(RUST_FEATFLAGS="--no-default-features --features devtriggers,threadcheck" RUST_TDIR=target)
+          FEAT=(RUST_FEATFLAGS="--no-default-features --features play-uri,play-feed,devtriggers,threadcheck" RUST_TDIR=target)
           make -j"$(nproc)" "${FEAT[@]}"
           make ipk "${FEAT[@]}"
           ls -la pkg/*.ipk

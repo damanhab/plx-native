@@ -27,7 +27,9 @@
 //!
 //! Step 4 is what keeps everything downstream unchanged: the 160-slot LRU still keys on
 //! `(string bytes, size, bold)` — run splitting is a pure function of the string, so the key still
-//! determines the texture — and the `ink_t`/`ink_b` cap-band machinery still measures one texture.
+//! determines the texture — and `text_tex_miss` computes `ink_t`/`ink_b` on the single composited
+//! surface before upload, while `text_cap_band` and `text_height` measure `"H"` via `glyph_band` /
+//! `TCACHE_CAP_MEMO` without creating a texture.
 //!
 //! **The chain, in order:** Inter (`appfont.ttf`) → the **bundled** `appfont-cjk.ttf` → the
 //! bundled monochrome emoji face `appfont-emoji.ttf` (see [`run_text`] for how its runs reach a
@@ -60,12 +62,13 @@
 //! a size align with every other, and making it depend on the script would break that for the mixed
 //! lines this feature exists to draw.
 //!
-//! **The fallback face is NOT emboldened for bold runs.** It ships at one weight (a second is
-//! ~13 MB), and SDL_ttf's synthetic bold is `FT_Outline_Embolden` at ppem/10 — 2.2 px at
-//! `size::MICRO`. Rendered against this face that fills 電視劇, 曇天 and 鬱 into solid blocks at
-//! **every** size in the ladder, 22 through 40. A weight mismatch beside bold Latin is a
-//! typographic compromise; an illegible ideograph is a defect, so bold runs use the regular
-//! fallback face.
+//! **The fallback face is emboldened by ONE raster pixel, not by SDL_ttf's synthetic bold.** It
+//! ships at one weight (a second is ~13 MB), and `TTF_STYLE_BOLD` is `FT_Outline_Embolden` at
+//! ppem/10 — 2.2 px at `size::MICRO` — which against this face fills 電視劇, 曇天 and 鬱 into
+//! solid blocks at **every** size in the ladder, 22 through 40. A bold run of it is therefore
+//! unioned with a copy of itself shifted one pixel right ([`embolden_row`],
+//! [`run_weight`]): visibly heavier beside bold Latin, and only a counter that is already
+//! one pixel wide can close.
 //!
 //! **Right-to-left text is shaped, never handed to SDL2_ttf.** Coverage is not support: Arabic
 //! needs joining and contextual shaping, Hebrew needs bidi reordering, and `TTF_RenderUTF8_Blended`
@@ -79,6 +82,7 @@
 //! `only_the_shaped_faces_carry_hebrew_or_arabic` keeps every SDL2_ttf face free of both scripts,
 //! so the chain can never pick an unshaped face for them.
 use std::collections::hash_map::DefaultHasher;
+use crate::gl_boundary::gl_imports;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -89,6 +93,7 @@ use std::ptr::{addr_of, addr_of_mut};
 use std::rc::Rc;
 
 use plx_base::surface::{LOGICAL_H as SCR_H, LOGICAL_W as SCR_W};
+use crate::gfx::{degrade_on_link_failure, GfxFault};
 use crate::overdraw::{gate, Class};
 
 /// Last resort only. Reaching this is a DEFECT, not a graceful degradation — see `font_at`.
@@ -123,12 +128,14 @@ pub fn app_font_path(bold: bool) -> std::path::PathBuf {
     std::path::PathBuf::from(std::ffi::OsStr::from_bytes(app_font(bold).to_bytes()))
 }
 
-/// **The HUD price model, read from its two faces**: the whole-pixel advances of the font files `regular` and
-/// `bold` name (the paths [`app_font_path`] returns, `appfont.ttf` and `appfont-bold.ttf`), as the one
-/// [`WholePixelMeasure`](plx_base::fontcov::advances::WholePixelMeasure) every side of the HUD lint prices with.
-/// Blocking file IO and two parses of faces of ~400 KB each, so a frame never calls it: `hud_cli` reads the model
-/// for the command line, and the player-HUD driver reads it once, on the storage worker. The error is the first
-/// face that failed, as `path: reason`.
+/// **The HUD price model, read from the faces the renderer uses**: the whole-pixel advances of the
+/// font files `regular` and `bold` name (the paths [`app_font_path`] returns, `appfont.ttf` and
+/// `appfont-bold.ttf`), with the bundled CJK face behind them for a character Inter has no glyph
+/// for, as the one [`WholePixelMeasure`](plx_base::fontcov::advances::WholePixelMeasure) every side
+/// of the HUD lint prices with. A host with no bundled CJK face simply measures the base faces'
+/// own advances. Blocking file IO and three parses, so a frame never calls it: `hud_cli` reads the
+/// model for the command line, and the player-HUD driver reads it once, on the storage worker. The
+/// error is the first base face that failed, as `path: reason`.
 pub fn read_price_model(
     regular: &std::path::Path,
     bold: &std::path::Path,
@@ -138,7 +145,12 @@ pub fn read_price_model(
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Face::parse(&bytes).ok_or_else(|| format!("{}: unreadable metrics tables", path.display()))
     };
-    Ok(WholePixelMeasure::new(face(regular)?, face(bold)?))
+    // The renderer draws a Han character from the bundled CJK face, not from Inter's .notdef box,
+    // so pricing it any other way would understate a Chinese HUD's cost by about half.
+    let cjk = std::fs::read(plx_base::paths::in_app_dir(CJK_FONT))
+        .ok()
+        .and_then(|bytes| Face::parse(&bytes));
+    Ok(WholePixelMeasure::new(face(regular)?, face(bold)?).with_cjk(cjk))
 }
 
 const VS_TEXT: &CStr = crate::gfx::glsl!("shaders/vs_text.vert");
@@ -218,15 +230,30 @@ extern "C" {
     fn TTF_SetFontStyle(font: *mut TtfFont, style: c_int);
     fn TTF_SetFontHinting(font: *mut TtfFont, hinting: c_int);
     fn SDL_FreeSurface(surf: *mut SdlSurface);
+}
+
+gl_imports! {
     // GLES2
-    fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int;
-    fn glBindTexture(target: c_uint, texture: c_uint);
-    fn glDeleteTextures(n: c_int, textures: *const c_uint);
-    fn glUniform2f(loc: c_int, x: f32, y: f32);
-    fn glUniform4fv(loc: c_int, count: c_int, value: *const f32);
-    fn glUniform1i(loc: c_int, x: c_int);
-    fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32);
-    fn glDrawArrays(mode: c_uint, first: c_int, count: c_int);
+    fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int; 0;
+    fn glBindTexture(target: c_uint, texture: c_uint); ();
+    fn glDeleteTextures(n: c_int, textures: *const c_uint); ();
+    fn glUniform2f(loc: c_int, x: f32, y: f32); ();
+    fn glUniform4fv(loc: c_int, count: c_int, value: *const f32); ();
+    fn glUniform1i(loc: c_int, x: c_int); ();
+    fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32); ();
+    /// The raw import: only [`glDrawArrays`] below calls it.
+    fn glDrawArrays_raw link "glDrawArrays" (mode: c_uint, first: c_int, count: c_int); ();
+}
+
+/// A draw call, booked in the straighten pass's ledger first with the extent it writes
+/// (`gfx::straighten::note_draw`): the pass draws over the boxes the frame drew into, and a glyph is a
+/// draw like any other. Shadows the raw import so the call sites below keep their spelling and add the
+/// extent ([`crate::gfx::set_rect`]'s answer for the quad's rect uniform); the same wrapper `gfx.rs` has.
+#[allow(non_snake_case)]
+#[inline(always)]
+unsafe fn glDrawArrays(mode: c_uint, first: c_int, count: c_int, extent: crate::gfx::straighten::Extent) {
+    crate::gfx::straighten::note_draw(extent);
+    glDrawArrays_raw(mode, first, count)
 }
 
 static mut TPROG: c_uint = 0;
@@ -255,7 +282,7 @@ static mut TLF_LEAD: c_int = 0;
 /// than the text dissolving.
 static mut TLF_VTOP: c_int = 0;
 static mut TLF_VBOT: c_int = 0;
-// the ink program (bound only while an [`InkClip`] is set) + its own uniform locations
+// the ink program (bound while an [`InkClip`] is set or the painter's rounded clip is live; its third slot carries the rounded clip) + its own uniform locations
 static mut TPROGI: c_uint = 0;
 static mut TLI_RECT: c_int = 0;
 static mut TLI_SCREEN: c_int = 0;
@@ -264,6 +291,9 @@ static mut TLI_TEX: c_int = 0;
 static mut TLI_A: c_int = 0;
 static mut TLI_B: c_int = 0;
 static mut TLI_P: c_int = 0;
+/// The ink program's third slot: the painter's ROUNDED CLIP ([`crate::gfx::rclip`]), as a rect and (radius, on).
+static mut TLI_C: c_int = 0;
+static mut TLI_Q: c_int = 0;
 
 /// Which side of an [`InkShape`] a draw is kept on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,8 +337,9 @@ pub fn ink_clip() -> Option<InkClip> {
     INK_CLIP.with(|c| c.get())
 }
 
-/// Bind the ink program with `clip`'s shapes as uniforms. `false` when the program did not link
-/// (the caller then draws plain).
+/// Bind the ink program with `clip`'s shapes as uniforms, and the painter's rounded clip
+/// ([`crate::gfx::rclip`]) in the third slot (off when none is live). `false` when the program did
+/// not link (the caller then draws plain).
 unsafe fn bind_ink(clip: &InkClip) -> bool {
     if TPROGI == 0 {
         return false;
@@ -326,6 +357,18 @@ unsafe fn bind_ink(clip: &InkClip) -> bool {
     glUniform4f(TLI_A, a[0], a[1], a[2], a[3]);
     glUniform4f(TLI_B, b[0], b[1], b[2], b[3]);
     glUniform4f(TLI_P, ra, ka, rb, kb);
+    // The rounded clip, always INSIDE: the same fold as an ink shape's (`rad` held to the half extents).
+    match crate::gfx::rclip() {
+        Some(c) => {
+            let rad = c.radius.min((c.x1 - c.x0) * 0.5).min((c.y1 - c.y0) * 0.5).max(0.0);
+            glUniform4f(TLI_C, c.x0, c.y0, c.x1, c.y1);
+            glUniform2f(TLI_Q, rad, 1.0);
+        }
+        None => {
+            glUniform4f(TLI_C, 0.0, 0.0, 0.0, 0.0);
+            glUniform2f(TLI_Q, 0.0, 0.0);
+        }
+    }
     true
 }
 
@@ -341,15 +384,15 @@ pub fn draw_mask_inked(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint: *const
         }
         glUniform4fv(TLI_COL, 1, tint);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform4f(TLI_RECT, x, y, w, h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = crate::gfx::set_rect(TLI_RECT, x, y, w, h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
     true
 }
 
 /// One opened face per pixel size, per array. 80 covers the whole `theme::size` ladder; the
 /// simulator's supersampled rendering (`surface::render_scale`, up to 4x) rasterises at up to 4x it.
-const FONT_SLOTS: usize = if cfg!(feature = "hostsim") { 320 } else { 80 };
+const FONT_SLOTS: usize = if cfg!(feature = "sim") { 320 } else { 80 };
 static FONTS: [AtomicPtr<TtfFont>; FONT_SLOTS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
 static FONTS_B: [AtomicPtr<TtfFont>; FONT_SLOTS] =
@@ -406,9 +449,9 @@ impl TCacheEntry {
     };
 }
 
-/// the cache key hash: string bytes + size + bold. The per-frame lookup is a linear scan of all
-/// 160 slots (~80-100 text ops/frame on the detail page); comparing one u64 first makes the
-/// non-matching 159 probes a single integer compare instead of a size/bold/byte-key memcmp each.
+/// The cache key hash: string bytes + size + bold. Per-frame lookups probe `TCACHE_IDX`
+/// (`TCacheIndex` hash table lookup), falling back to a linear scan only when the index has no
+/// empty sentinel.
 fn key_hash(s: &[u8], sz: c_int, bold: c_int) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -424,8 +467,171 @@ fn key_hash(s: &[u8], sz: c_int, bold: c_int) -> u64 {
 // headroom past the ~80 simultaneous worst case, stable text is a pure cache hit after first paint.
 // The simulator's supersampled rendering keeps a second, `n`x texture per visible string beside
 // the logical one layout measures, so it gets the room for both.
-const TCACHE: usize = if cfg!(feature = "hostsim") { 480 } else { 160 };
+const TCACHE: usize = if cfg!(feature = "sim") { 480 } else { 160 };
+const TCACHE_IDX_BUCKETS: usize = if cfg!(feature = "sim") { 1024 } else { 256 };
+const TCACHE_IDX_MASK: usize = TCACHE_IDX_BUCKETS - 1;
+const TCACHE_IDX_EMPTY: u16 = u16::MAX;
+const TCACHE_CAP_MEMO_SLOTS: usize = 24;
+
+#[derive(Clone, Copy)]
+struct TCacheIndex {
+    buckets: [u16; TCACHE_IDX_BUCKETS],
+}
+
+impl TCacheIndex {
+    const EMPTY: Self = Self {
+        buckets: [TCACHE_IDX_EMPTY; TCACHE_IDX_BUCKETS],
+    };
+
+    fn clear(&mut self) {
+        self.buckets.fill(TCACHE_IDX_EMPTY);
+    }
+
+    #[inline]
+    fn entry_matches(e: &TCacheEntry, s_bytes: &[u8], sz: c_int, bold: c_int, hash: u64) -> bool {
+        // klen + prefix, not full equality: the stored key is truncated to 95 bytes (see
+        // TCacheEntry::klen) — starts_with degrades to equality for every short string.
+        e.hash == hash
+            && e.tex != 0
+            && e.sz == sz
+            && e.bold == bold
+            && e.klen as usize == s_bytes.len()
+            && s_bytes.starts_with(entry_key(e))
+    }
+
+    fn lookup(
+        &self,
+        cache: &[TCacheEntry; TCACHE],
+        s_bytes: &[u8],
+        sz: c_int,
+        bold: c_int,
+        hash: u64,
+    ) -> Option<usize> {
+        let mut b = (hash as usize) & TCACHE_IDX_MASK;
+        for _ in 0..TCACHE_IDX_BUCKETS {
+            let raw = self.buckets[b];
+            if raw == TCACHE_IDX_EMPTY {
+                return None;
+            }
+            let slot = raw as usize;
+            if slot < TCACHE && Self::entry_matches(&cache[slot], s_bytes, sz, bold, hash) {
+                return Some(slot);
+            }
+            b = (b + 1) & TCACHE_IDX_MASK;
+        }
+        // Guarded fallback if the index was somehow saturated without an empty sentinel.
+        cache
+            .iter()
+            .position(|e| Self::entry_matches(e, s_bytes, sz, bold, hash))
+    }
+
+    fn insert(&mut self, cache: &[TCacheEntry; TCACHE], slot: usize, hash: u64) {
+        let mut b = (hash as usize) & TCACHE_IDX_MASK;
+        for _ in 0..TCACHE_IDX_BUCKETS {
+            let raw = self.buckets[b];
+            if raw == TCACHE_IDX_EMPTY || raw as usize == slot {
+                self.buckets[b] = slot as u16;
+                return;
+            }
+            b = (b + 1) & TCACHE_IDX_MASK;
+        }
+        self.rebuild(cache);
+    }
+
+    fn remove(&mut self, cache: &[TCacheEntry; TCACHE], slot: usize, old_hash: u64) {
+        let mut b = (old_hash as usize) & TCACHE_IDX_MASK;
+        let mut found = None;
+        for _ in 0..TCACHE_IDX_BUCKETS {
+            let raw = self.buckets[b];
+            if raw == TCACHE_IDX_EMPTY {
+                break;
+            }
+            if raw as usize == slot {
+                found = Some(b);
+                break;
+            }
+            b = (b + 1) & TCACHE_IDX_MASK;
+        }
+        let Some(mut empty) = found else { return };
+        let mut cur = (empty + 1) & TCACHE_IDX_MASK;
+        for _ in 0..TCACHE_IDX_BUCKETS {
+            let raw = self.buckets[cur];
+            if raw == TCACHE_IDX_EMPTY {
+                self.buckets[empty] = TCACHE_IDX_EMPTY;
+                return;
+            }
+            let home = (cache[raw as usize].hash as usize) & TCACHE_IDX_MASK;
+            let dist_empty = empty.wrapping_sub(home) & TCACHE_IDX_MASK;
+            let dist_cur = cur.wrapping_sub(home) & TCACHE_IDX_MASK;
+            if dist_empty < dist_cur {
+                self.buckets[empty] = raw;
+                empty = cur;
+            }
+            cur = (cur + 1) & TCACHE_IDX_MASK;
+        }
+        self.buckets[empty] = TCACHE_IDX_EMPTY;
+    }
+
+    fn rebuild(&mut self, cache: &[TCacheEntry; TCACHE]) {
+        self.clear();
+        for (slot, e) in cache.iter().enumerate() {
+            if e.tex != 0 {
+                self.insert(cache, slot, e.hash);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapMemo {
+    entries: [(c_int, c_int, f32, f32, f32); TCACHE_CAP_MEMO_SLOTS],
+    len: usize,
+    next: usize,
+}
+
+impl CapMemo {
+    const EMPTY: Self = Self {
+        entries: [(0, 0, 0.0, 0.0, 0.0); TCACHE_CAP_MEMO_SLOTS],
+        len: 0,
+        next: 0,
+    };
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    fn get(&self, sz: c_int, bold: c_int) -> Option<(f32, f32, f32)> {
+        for &(s, b, line_h, it, ib) in &self.entries[..self.len] {
+            if s == sz && b == bold {
+                return Some((line_h, it, ib));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, sz: c_int, bold: c_int, metrics: (f32, f32, f32)) {
+        for e in &mut self.entries[..self.len] {
+            if e.0 == sz && e.1 == bold {
+                e.2 = metrics.0;
+                e.3 = metrics.1;
+                e.4 = metrics.2;
+                return;
+            }
+        }
+        if self.len < TCACHE_CAP_MEMO_SLOTS {
+            self.entries[self.len] = (sz, bold, metrics.0, metrics.1, metrics.2);
+            self.len += 1;
+        } else {
+            self.entries[self.next] = (sz, bold, metrics.0, metrics.1, metrics.2);
+            self.next = (self.next + 1) % TCACHE_CAP_MEMO_SLOTS;
+        }
+    }
+}
+
 static mut TCACHE_A: [TCacheEntry; TCACHE] = [TCacheEntry::ZERO; TCACHE];
+static mut TCACHE_IDX: TCacheIndex = TCacheIndex::EMPTY;
+static mut TCACHE_CAP_MEMO: CapMemo = CapMemo::EMPTY;
 static mut TCLOCK: c_uint = 0;
 
 /// **The glyph cache's OCCUPANCY instruments** (spec §8.1), main-render-thread only like the cache
@@ -496,16 +702,19 @@ pub fn capture_text_runs_for_test(f: impl FnOnce()) -> Vec<String> {
 /// Does the resident cache already hold this exact key? Unlike `text_tex`, this does not touch the
 /// LRU or the frame occupancy: merely observing a destination must not make it hot.
 fn cache_has(s: &[u8], sz: c_int, bold: c_int) -> bool {
+    // Host tests have no glyph cache: the residency ledger [`rasterise_warm`] writes is the cache
+    // there, so a string a drain made resident is not queued again, as on the device. Without it
+    // a recording walk repeated every frame requeues what the drain just rasterised and the queue
+    // of a page with more strings than one frame's budget never empties.
+    #[cfg(any(test, feature = "test-support"))]
+    if PREWARMED_FOR_TEST.with(|w| w.borrow().iter().any(|k| k.sz == sz && k.bold == bold && k.bytes == s)) {
+        return true;
+    }
     let hash = key_hash(s, sz, bold);
     unsafe {
-        (&*addr_of!(TCACHE_A)).iter().any(|e| {
-            e.hash == hash
-                && e.tex != 0
-                && e.sz == sz
-                && e.bold == bold
-                && e.klen as usize == s.len()
-                && s.starts_with(entry_key(e))
-        })
+        let cache = &*addr_of!(TCACHE_A);
+        let idx = &*addr_of!(TCACHE_IDX);
+        idx.lookup(cache, s, sz, bold, hash).is_some()
     }
 }
 
@@ -777,6 +986,9 @@ pub fn warm_fonts_idle(budget_us: u64, now: impl FnMut() -> u64) -> usize {
         let f = font_at(sz, bold);
         if f.is_null() {
             return;
+        }
+        if glyphs.first() == WARM_GLYPHS.first() {
+            let _ = font_metrics(sz, bold);
         }
         if let Ok(run) = CString::new(glyphs) {
             let (mut w, mut h) = (0, 0);
@@ -1072,9 +1284,26 @@ fn link_covers(link: Link, cp: u32) -> bool {
     }
 }
 
+/// Cache a lazily opened font pointer in `slot`, including a negative-cache sentinel when `open`
+/// returns null so a link whose cmap parsed but whose face cannot open is not retried on disk on
+/// every frame.
+fn open_cached_font<T>(slot: &AtomicPtr<T>, open: impl FnOnce() -> *mut T) -> *mut T {
+    let failed = std::ptr::NonNull::<T>::dangling().as_ptr();
+    let p = slot.load(Ordering::Acquire);
+    if p == failed {
+        return std::ptr::null_mut();
+    }
+    if !p.is_null() {
+        return p;
+    }
+    let f = open();
+    slot.store(if f.is_null() { failed } else { f }, Ordering::Release);
+    f
+}
+
 /// The shaping library's face for a run of a right-to-left link, at `sz` and in its own bold.
-/// `None` if the face will not open, which the callers treat like a link whose `TTF_Font` will
-/// not: the run falls back to the base face and its boxes.
+/// `None` if the face will not open (cached so subsequent frames do not retry disk I/O), which
+/// the callers treat by falling back to the base face and its boxes rather than an unshaped face.
 unsafe fn shaped_face(link: Link, sz: c_int, bold: c_int) -> Option<std::mem::ManuallyDrop<crate::rtl::Face>> {
     let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
     let slot = match (link, bold != 0) {
@@ -1083,19 +1312,24 @@ unsafe fn shaped_face(link: Link, sz: c_int, bold: c_int) -> Option<std::mem::Ma
         (_, false) => &FACES_ARABIC[sz],
         (_, true) => &FACES_ARABIC_B[sz],
     };
-    let mut p = slot.load(Ordering::Relaxed);
+    let p = open_cached_font(slot, || {
+        crate::rtl::Face::open(&shaped_file(link, bold != 0), sz as i32)
+            .map_or(std::ptr::null_mut(), crate::rtl::Face::into_raw)
+    });
     if p.is_null() {
-        p = crate::rtl::Face::open(&shaped_file(link, bold != 0), sz as i32)?.into_raw();
-        slot.store(p, Ordering::Relaxed);
+        return None;
     }
     Some(crate::rtl::Face::borrow_raw(p))
 }
 
 /// The face for one run. Among the SDL2_ttf links bold exists only on [`Link::Base`] (the shaped
-/// links open their own bold cuts, [`shaped_face`]): the fallback ships at a single
-/// weight, and SDL_ttf's synthetic bold turns dense ideographs into solid blocks at every UI size
-/// (measured — see this module's header). So a bold CJK run renders in the regular fallback face,
-/// which is also what halves the memory below.
+/// links open their own bold cuts, [`shaped_face`]): the fallback ships at a single weight, and
+/// SDL_ttf's synthetic bold turns dense ideographs into solid blocks at every UI size (measured —
+/// see this module's header). A bold CJK run therefore takes the regular fallback face and gets
+/// its weight from [`embolden_row`] at composite time, which is also what halves the memory below.
+/// A `null` return means this link's face would not open (negative-cached so disk I/O is not
+/// retried every frame); [`resolve_run_face`] then tries subsequent covering links in [`CHAIN`]
+/// before falling back to the base face with no synthetic weight.
 ///
 /// **Cost, and why it is lazy.** SDL_ttf 2.0.x opens one `FT_Face` per (file, ptsize) — there is
 /// no size sharing — and this face has 44097 glyphs, so its `loca`, `hmtx` and `cmap` are large.
@@ -1115,20 +1349,91 @@ unsafe fn link_font(link: Link, sz: c_int, bold: c_int) -> *mut TtfFont {
         Link::Emoji => &FONTS_EMOJI[sz],
         _ => &FONTS_SYS[sz],
     };
-    let mut f = slot.load(Ordering::Relaxed);
-    if f.is_null() {
+    open_cached_font(slot, || {
         let file = link_file(link);
         let Ok(c) = CString::new(file.into_os_string().into_encoded_bytes()) else {
             return std::ptr::null_mut();
         };
-        f = TTF_OpenFont(c.as_ptr(), sz as c_int);
+        let f = TTF_OpenFont(c.as_ptr(), sz as c_int);
         if !f.is_null() {
             // The same light-hinting contract the base face is opened under (see `font_at`).
             TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
         }
-        slot.store(f, Ordering::Relaxed);
+        f
+    })
+}
+
+/// Resolve the SDL2_ttf face for a non-shaped run: try `primary` first, and if it fails to open,
+/// walk subsequent non-base, non-shaped links in [`CHAIN`] that cover `run_str` (preferring a
+/// link that covers every visible character in the run, otherwise the link covering the most).
+///
+/// Returns `Some((link, face))` for the link that actually opened, or `None` when no covering
+/// link could be opened (callers then fall back to the base face with no synthetic bold).
+fn resolve_run_face<T>(
+    primary: Link,
+    run_str: &str,
+    covers: impl Fn(Link, u32) -> bool,
+    mut open: impl FnMut(Link) -> *mut T,
+) -> Option<(Link, *mut T)> {
+    if primary.shaped() {
+        return None;
     }
-    f
+    let f = open(primary);
+    if !f.is_null() {
+        return Some((primary, f));
+    }
+    if primary == Link::Base {
+        return None;
+    }
+    let pos = CHAIN.iter().position(|&l| l == primary)?;
+    let mut visible = 0usize;
+    for ch in run_str.chars() {
+        if !is_bidi_control(ch as u32) {
+            visible += 1;
+        }
+    }
+    if visible == 0 {
+        return None;
+    }
+
+    let mut partial: [(Link, usize); CHAIN.len()] = [(Link::Base, 0); CHAIN.len()];
+    let mut n_partial = 0usize;
+    for &cand in &CHAIN[pos + 1..] {
+        if cand == Link::Base || cand.shaped() {
+            continue;
+        }
+        let mut hit = 0usize;
+        for ch in run_str.chars() {
+            let cp = ch as u32;
+            if is_bidi_control(cp) {
+                continue;
+            }
+            if covers(cand, cp) {
+                hit += 1;
+            }
+        }
+        if hit == 0 {
+            continue;
+        }
+        if hit == visible {
+            let f = open(cand);
+            if !f.is_null() {
+                return Some((cand, f));
+            }
+        } else {
+            partial[n_partial] = (cand, hit);
+            n_partial += 1;
+        }
+    }
+    let partial = &mut partial[..n_partial];
+    partial.sort_by(|a, b| b.1.cmp(&a.1));
+    for &(cand, _) in partial.iter() {
+        let f = open(cand);
+        if !f.is_null() {
+            return Some((cand, f));
+        }
+    }
+    None
 }
 
 /// A string's split into single-face runs. Fixed capacity so the common path allocates nothing;
@@ -1453,6 +1758,55 @@ fn buf_ink_v(px: &[u8], w: c_int, h: c_int) -> (c_int, c_int) {
     }
 }
 
+/// The synthetic-bold weight of one run, in pixels of rightward shift, **for the face that actually
+/// opened for it**.
+///
+/// A fallback face ships at ONE weight: a second cut of Noto Sans CJK is ~13 MB, and SDL_ttf's
+/// own synthetic bold (`TTF_STYLE_BOLD` -> `FT_Outline_Embolden` at ppem/10) is 2.2 px at
+/// `size::MICRO` and 4 px at `size::TITLE`, which fills a dense ideograph's counters into solid
+/// blocks at every rung of the ladder. So a bold CJK run is emboldened here instead, by unioning
+/// the run with a copy of itself shifted one pixel right: one raster pixel is ~0.045 em at 22 px
+/// and ~0.025 em at 40 px, against the ~0.035 em a real bold face's two stems add. That reads as
+/// bold beside a bold Latin word, and it closes only a counter that is already one pixel wide —
+/// the raster's own floor, where the 2.2–4 px expansion above closes counters two and three
+/// pixels wide. A vertical component is deliberately absent: it would drop the run a pixel below
+/// the Latin sharing its baseline.
+///
+/// `resolved` is whether the run's own face opened. When it did not, `render_runs` draws the run
+/// with the BASE face, which has a real bold cut — the weight must then be zero, or bold CJK would
+/// be emboldened twice on the one path where the bundled face is missing from the install.
+fn run_weight(link: Link, bold: c_int, resolved: bool) -> c_int {
+    if bold == 0 || !resolved {
+        return 0;
+    }
+    match link {
+        // The two faces a CJK run may resolve to. `Emoji` is a pictograph (weight means nothing to
+        // it) and the shaped links carry real bold cuts, [`shaped_face`].
+        Link::Cjk | Link::Sys => 1,
+        _ => 0,
+    }
+}
+
+/// Union one row of a white+coverage surface into `dst`, shifted `dx` pixels right: the synthetic
+/// bold of [`run_weight`]. A hard copy would overwrite the pixel the shift lands on; the max
+/// keeps the union, which is exactly "the glyph, one pixel heavier on its right". The last `dx`
+/// columns get no second copy, so a run never paints past its own advance and the width the label
+/// was laid out with is the width it still has.
+unsafe fn embolden_row(dst: *mut u8, src: *const u8, px: usize, dx: usize) {
+    if dx == 0 || px == 0 {
+        return;
+    }
+    let dst = std::slice::from_raw_parts_mut(dst, px * 4);
+    let src = std::slice::from_raw_parts(src, px * 4);
+    for k in (0..px.saturating_sub(dx)).rev() {
+        let a = src[k * 4 + 3];
+        let at = (k + dx) * 4;
+        if a > dst[at + 3] {
+            dst[at..at + 4].copy_from_slice(&[255, 255, 255, a]);
+        }
+    }
+}
+
 /// One run's pixels inside the composite: a surface SDL2_ttf rendered, or a box the shaping
 /// library rendered (8-bit coverage, its baseline `ascent` rows down).
 enum Part {
@@ -1489,10 +1843,10 @@ unsafe fn render_runs(
         a: 255,
     };
     let spans = layout.spans();
-    // (part, x, ascent) per run. Surfaces are freed on every exit path below.
-    let mut parts: Vec<(Part, c_int, c_int)> = Vec::with_capacity(spans.len());
-    let free_all = |parts: &Vec<(Part, c_int, c_int)>| {
-        for (p, _, _) in parts {
+    // (part, x, ascent, synthetic-bold shift) per run. Surfaces are freed on every exit path below.
+    let mut parts: Vec<(Part, c_int, c_int, c_int)> = Vec::with_capacity(spans.len());
+    let free_all = |parts: &Vec<(Part, c_int, c_int, c_int)>| {
+        for (p, _, _, _) in parts {
             if let Part::Sdl(s) = p {
                 SDL_FreeSurface(*s);
             }
@@ -1510,16 +1864,23 @@ unsafe fn render_runs(
                 rise = rise.max(run.ascent - base_asc);
                 let (x, asc) = (w, run.ascent);
                 w += run.w;
-                parts.push((Part::Shaped(run), x, asc));
+                parts.push((Part::Shaped(run), x, asc, 0));
                 continue;
             }
             // The face would not open: the base face's boxes for this run, as for any link.
         }
-        let f = link_font(sp.link, sz, bold);
-        // A link whose face will not open is not fatal: fall back to the base face, which draws
-        // the run's .notdef boxes — the pre-chain result for that run only.
-        let f = if f.is_null() { base } else { f };
-        let text = span_text(s, sp, layout.bidi());
+        let (eff_link, f, resolved) =
+            match resolve_run_face(sp.link, &s[sp.from..sp.to], link_covers, |l| link_font(l, sz, bold)) {
+                Some((l, face)) => (l, face, true),
+                None => (if sp.link.shaped() { sp.link } else { Link::Base }, base, false),
+            };
+        // A link whose face will not open tries subsequent covering links in `CHAIN` first; only
+        // when none can open do we fall back to the base face (.notdef boxes). `run_weight` and
+        // `span_text` see the link that actually opened so synthetic bold and emoji rewrites match
+        // the active face.
+        let weight = run_weight(eff_link, bold, resolved);
+        let eff_span = Span { link: eff_link, ..*sp };
+        let text = span_text(s, &eff_span, layout.bidi());
         if text.is_empty() {
             continue;
         }
@@ -1534,7 +1895,7 @@ unsafe fn render_runs(
         }
         let asc = TTF_FontAscent(f);
         below = below.max((*surf).h - asc);
-        parts.push((Part::Sdl(surf), w, asc));
+        parts.push((Part::Sdl(surf), w, asc, weight));
         w += (*surf).w;
     }
     let h = rise + base_asc + below;
@@ -1544,8 +1905,8 @@ unsafe fn render_runs(
     }
     let stride = w as usize * 4;
     let mut out = vec![0u8; stride * h as usize];
-    for (part, x, asc) in &parts {
-        let (x, asc) = (*x, *asc);
+    for (part, x, asc, weight) in &parts {
+        let (x, asc, weight) = (*x, *asc, *weight);
         // negative when the run's face rises higher than the composite's top
         let dy = rise + base_asc - asc;
         match part {
@@ -1556,6 +1917,8 @@ unsafe fn render_runs(
                 if src.is_null() {
                     continue;
                 }
+                // the pixels of this run that fit in the composite's row
+                let px = ((sw as usize * 4).min(stride - x as usize * 4)) / 4;
                 for row in 0..sh {
                     let y = dy + row;
                     if y < 0 {
@@ -1564,12 +1927,23 @@ unsafe fn render_runs(
                     if y >= h {
                         break;
                     }
-                    let n = (sw as usize * 4).min(stride - x as usize * 4);
                     std::ptr::copy_nonoverlapping(
                         src.add(row as usize * pitch),
                         out.as_mut_ptr().add(y as usize * stride + x as usize * 4),
-                        n,
+                        px * 4,
                     );
+                }
+                if weight > 0 {
+                    // The synthetic bold is a second pass over the run's own box, never a wider
+                    // texture: the advance sum the label was laid out with does not move.
+                    for row in 0..sh {
+                        let y = dy + row;
+                        if y < 0 || y >= h {
+                            continue;
+                        }
+                        let dst = out.as_mut_ptr().add(y as usize * stride + x as usize * 4);
+                        embolden_row(dst, src.add(row as usize * pitch), px, weight as usize);
+                    }
                 }
             }
             Part::Shaped(run) => {
@@ -1609,20 +1983,22 @@ unsafe fn publish_text_ok() -> bool {
     true
 }
 
-pub fn init_text() {
+pub fn init_text() -> Result<(), GfxFault> {
     FITTED_LINES.with(|cache| cache.borrow_mut().entries.clear());
     MEASURED_BOUNDS.with(|cache| cache.borrow_mut().entries.clear());
     unsafe {
+        (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).clear();
         if !ttf_init() {
             log("TTF_Init failed");
-            return;
+            return Ok(());
         }
         TPROG = match crate::gfx::link_program(VS_TEXT.as_ptr(), FS_TEXT.as_ptr()) {
-            Some(p) => p,
-            None => {
+            Ok(p) => p,
+            Err(GfxFault::Link) => {
                 log("text prog link failed");
-                return;
+                return Ok(());
             }
+            Err(fault) => return Err(fault),
         };
         TL_RECT = glGetUniformLocation(TPROG, c"u_trect".as_ptr());
         TL_SCREEN = glGetUniformLocation(TPROG, c"u_tscreen".as_ptr());
@@ -1630,12 +2006,10 @@ pub fn init_text() {
         TL_TEX = glGetUniformLocation(TPROG, c"u_tex".as_ptr());
         // the fade program shares VS_TEXT; a link failure leaves TPROGF=0 and draw_text_fade
         // falls back to the plain path (the fade is a nicety, not load-bearing)
-        TPROGF = crate::gfx::link_program(VS_TEXT.as_ptr(), FS_TEXT_FADE.as_ptr()).unwrap_or_else(
-            || {
-                log("text fade prog link failed");
-                0
-            },
-        );
+        TPROGF = degrade_on_link_failure(
+            crate::gfx::link_program(VS_TEXT.as_ptr(), FS_TEXT_FADE.as_ptr()),
+            "text fade prog link failed",
+        )?;
         if TPROGF != 0 {
             TLF_RECT = glGetUniformLocation(TPROGF, c"u_trect".as_ptr());
             TLF_SCREEN = glGetUniformLocation(TPROGF, c"u_tscreen".as_ptr());
@@ -1648,12 +2022,10 @@ pub fn init_text() {
         }
         // the ink program shares VS_TEXT too; without it a label crossed by a capsule's rounded end
         // is painted plain (a nicety again: the stretches' ink is still chosen, only the edge is square)
-        TPROGI = crate::gfx::link_program(VS_TEXT.as_ptr(), FS_TEXT_INK.as_ptr()).unwrap_or_else(
-            || {
-                log("text ink prog link failed");
-                0
-            },
-        );
+        TPROGI = degrade_on_link_failure(
+            crate::gfx::link_program(VS_TEXT.as_ptr(), FS_TEXT_INK.as_ptr()),
+            "text ink prog link failed",
+        )?;
         if TPROGI != 0 {
             TLI_RECT = glGetUniformLocation(TPROGI, c"u_trect".as_ptr());
             TLI_SCREEN = glGetUniformLocation(TPROGI, c"u_tscreen".as_ptr());
@@ -1662,6 +2034,9 @@ pub fn init_text() {
             TLI_A = glGetUniformLocation(TPROGI, c"u_ma".as_ptr());
             TLI_B = glGetUniformLocation(TPROGI, c"u_mb".as_ptr());
             TLI_P = glGetUniformLocation(TPROGI, c"u_mp".as_ptr());
+            TLI_C = glGetUniformLocation(TPROGI, c"u_mc".as_ptr());
+            TLI_Q = glGetUniformLocation(TPROGI, c"u_mq".as_ptr());
+            crate::gfx::rclip_masked_program(TPROGI);
         }
         // Constant uniforms, set once per program (per-program state): the fixed 1920x1080
         // screen and sampler unit 0. draw_text/_fade no longer re-send them per string.
@@ -1683,6 +2058,7 @@ pub fn init_text() {
         // which is a shared reference to a `static mut` (`static_mut_refs`, a future hard error)
         log(&format!("init_text ok={}", *addr_of!(TEXT_OK)));
     }
+    Ok(())
 }
 
 /// **The fonts without the renderer.** [`init_text`] opens the fonts AND links the text shaders, so it
@@ -1785,21 +2161,13 @@ unsafe fn text_tex(
     let hash = key_hash(s_bytes, sz, bold);
     {
         let cache = &mut *addr_of_mut!(TCACHE_A);
-        for e in cache.iter_mut() {
-            // klen + prefix, not full equality: the stored key is truncated to 95 bytes (see
-            // TCacheEntry::klen) — starts_with degrades to equality for every short string.
-            if e.hash == hash
-                && e.tex != 0
-                && e.sz == sz
-                && e.bold == bold
-                && e.klen as usize == s_bytes.len()
-                && s_bytes.starts_with(entry_key(e))
-            {
-                TCLOCK = TCLOCK.wrapping_add(1);
-                e.use_ = TCLOCK;
-                touch(e);
-                return (e.tex, e.w, e.h, e.ink_t, e.ink_b, e.rise);
-            }
+        let idx = &*addr_of!(TCACHE_IDX);
+        if let Some(slot) = idx.lookup(cache, s_bytes, sz, bold, hash) {
+            let e = &mut cache[slot];
+            TCLOCK = TCLOCK.wrapping_add(1);
+            e.use_ = TCLOCK;
+            touch(e);
+            return (e.tex, e.w, e.h, e.ink_t, e.ink_b, e.rise);
         }
     }
     // A miss rasterises, scans ink and allocates a fresh GL texture — the first-use cost a cold
@@ -1818,14 +2186,6 @@ unsafe fn render_white(f: *mut TtfFont, s_c: *const c_char) -> *mut SdlSurface {
         a: 255,
     };
     TTF_RenderUTF8_Blended(f, s_c, white)
-}
-
-/// **Is there no renderer?** True when the fonts are open but no text shader was ever linked: the state
-/// [`init_fonts_headless`] leaves (`init_text` publishes `TEXT_OK` only after its programs link, so in
-/// the app the two are never apart). Derived from the shader, not kept in a flag of its own, so it
-/// cannot disagree with it.
-unsafe fn no_renderer() -> bool {
-    *addr_of!(TPROG) == 0
 }
 
 /// One glyph's line height and ink band `(h, ink_top, ink_bottom)` straight from the rendered surface,
@@ -1966,8 +2326,10 @@ unsafe fn cache_store(
     rise: c_int,
 ) -> (c_uint, c_int, c_int, c_int, c_int, c_int) {
     let cache = &mut *addr_of_mut!(TCACHE_A);
+    let idx = &mut *addr_of_mut!(TCACHE_IDX);
     let slot = take_slot(cache);
     if cache[slot].tex != 0 {
+        idx.remove(cache, slot, cache[slot].hash);
         crate::gfx::tex_ledger::deleted(cache[slot].tex);
         glDeleteTextures(1, &cache[slot].tex);
     }
@@ -1995,6 +2357,9 @@ unsafe fn cache_store(
     cache[slot].rise = rise;
     TCLOCK = TCLOCK.wrapping_add(1);
     cache[slot].use_ = TCLOCK;
+    if tex != 0 {
+        idx.insert(cache, slot, hash);
+    }
     // The slot's `last_frame` is deliberately NOT reset first: a slot recycled mid-frame was
     // already counted by whoever touched it, and counting it twice would let `live_this_frame`
     // exceed the number of slots there are.
@@ -2046,6 +2411,32 @@ pub fn text_width_tracked(s: *const c_char, sz: c_int, bold: c_int, letter_spaci
     }
     let text = unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy();
     effective_tracking(&text, letter_spacing) * cluster_starts(&text).len().saturating_sub(1) as f32 + w
+}
+
+/// The px a `letter_spacing` tracking adds to (or, negative, takes from) `s`'s untracked width:
+/// the same gap count and the same right-to-left refusal [`text_width_tracked`] applies, for a
+/// caller whose widths come from somewhere else (a replayed `Measure`).
+pub fn tracking_extra(s: &str, letter_spacing: f32) -> f32 {
+    effective_tracking(s, letter_spacing) * cluster_starts(s).len().saturating_sub(1) as f32
+}
+
+/// Inter's ascent and descent in em (hhea 1984 / 494 of 2048): the font box a CSS line box is
+/// built around. SDL_ttf puts the baseline `ascent` rows under the surface top, so the same
+/// numbers locate where a design board's `line-height` puts the glyphs.
+pub const FONT_ASCENT_EM: f32 = 0.96875;
+pub const FONT_DESCENT_EM: f32 = 0.2412;
+
+/// **How far a CSS line box of height `leading` sets the cap top below the box top** for text of
+/// `sz` whose cap height is `cap_h`: the baseline stands `half-leading + ascent` under the box top,
+/// the cap top a cap height above it. Done the way Blink does it, which is what a board rendered
+/// in Chrome shows: ascent and descent each round to whole px, and the half-leading
+/// `(leading - (ascent + descent)) / 2` floors (negative when the line is tighter than the font
+/// box). `TextView` and `Label` anchor the CAP TOP on the y they are given, so a block a board
+/// specifies as a CSS box (`top`, `line-height`) draws at `box top + css_cap_drop(..)`.
+pub fn css_cap_drop(sz: c_int, leading: f32, cap_h: f32) -> f32 {
+    let sz = sz as f32;
+    let (ascent, descent) = ((FONT_ASCENT_EM * sz).round(), (FONT_DESCENT_EM * sz).round());
+    ((leading - (ascent + descent)) * 0.5).floor() + ascent - cap_h
 }
 
 /// `s`'s tracking as [`effective_tracking`] decides it, for the draw entry points that hold a
@@ -2135,9 +2526,13 @@ fn measure_native_bounds(s: &CStr, sz: c_int, bold: c_int) -> ((f32, f32), bool)
                         continue;
                     }
                 }
-                let f = link_font(sp.link, sz, bold);
-                let f = if f.is_null() { font_at(sz, bold) } else { f };
-                let text = span_text(st, sp, l.bidi());
+                let (eff_link, f) =
+                    match resolve_run_face(sp.link, &st[sp.from..sp.to], link_covers, |l| link_font(l, sz, bold)) {
+                        Some((l, face)) => (l, face),
+                        None => (if sp.link.shaped() { sp.link } else { Link::Base }, base),
+                    };
+                let eff_span = Span { link: eff_link, ..*sp };
+                let text = span_text(st, &eff_span, l.bidi());
                 if text.is_empty() {
                     continue;
                 }
@@ -2631,6 +3026,21 @@ mod supplied_elide_tests {
     }
 }
 
+/// Shared memoized `(line_h, cap_top, cap_bot)` for `(sz, bold)` measured once from `"H"` via
+/// [`glyph_band`], with no GL texture upload or `TCACHE_A` entry.
+unsafe fn font_metrics(sz: c_int, bold: c_int) -> (f32, f32, f32) {
+    if let Some(metrics) = (&*addr_of!(TCACHE_CAP_MEMO)).get(sz, bold) {
+        return metrics;
+    }
+    let (h, ink_t, ink_b) = glyph_band(c"H", sz, bold);
+    if h <= 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let metrics = (h as f32, ink_t as f32, ink_b as f32);
+    (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).insert(sz, bold, metrics);
+    metrics
+}
+
 /// rendered height in px of a line of text at `sz`/`bold` — the font's line height, independent of
 /// the string. Used to vertically center a glyph on a text line (e.g. the transport clock).
 pub fn text_height(sz: c_int, bold: c_int) -> f32 {
@@ -2638,11 +3048,7 @@ pub fn text_height(sz: c_int, bold: c_int) -> f32 {
         if TEXT_OK == 0 {
             return sz as f32;
         }
-        if no_renderer() {
-            return glyph_band(c"0", sz, bold).0 as f32;
-        }
-        let (_tex, _w, h, _it, _ib, _rise) = text_tex(b"0", c"0".as_ptr(), sz, bold);
-        h as f32
+        font_metrics(sz, bold).0
     }
 }
 
@@ -2656,12 +3062,8 @@ pub fn text_cap_band(sz: c_int, bold: c_int) -> (f32, f32) {
         if TEXT_OK == 0 {
             return (sz as f32 * 0.15, sz as f32 * 0.9);
         }
-        if no_renderer() {
-            let (_h, ink_t, ink_b) = glyph_band(c"H", sz, bold);
-            return (ink_t as f32, ink_b as f32);
-        }
-        let (_t, _w, _h, it, ib, _rise) = text_tex(b"H", c"H".as_ptr(), sz, bold);
-        (it as f32, ib as f32)
+        let (_h, top, bot) = font_metrics(sz, bold);
+        (top, bot)
     }
 }
 
@@ -2702,9 +3104,10 @@ pub fn text_vcenter_y(sz: c_int, bold: c_int, cy: f32) -> f32 {
 /// an ULP for the privilege.
 pub fn baseline_y(sz: c_int, bold: c_int, on_sz: c_int, on_bold: c_int, on_y: f32) -> f32 {
     // The same-token case is the COMMON one — a flow resolves its own reference run through here
-    // too — and it is not free: `text_cap_band` rasterizes through the glyph cache, whose lookup is
-    // a linear scan of 160 entries. Twice per heading, per shelf, per frame, inside the grid draw
-    // loop, to compute a difference that is zero by construction. Take it as an identity instead.
+    // too — and avoiding it skips `text_cap_band` altogether (even with `TCACHE_CAP_MEMO`'s
+    // `CapMemo` memoizing `(sz, bold)` before calling `glyph_band`). Twice per
+    // heading, per shelf, per frame, inside the grid draw loop, to compute a difference that is
+    // zero by construction. Take it as an identity instead.
     if sz == on_sz && bold == on_bold {
         return on_y;
     }
@@ -2723,7 +3126,7 @@ unsafe fn drawn_tex(
     bold: c_int,
     logical: (c_uint, c_int, c_int, c_int),
 ) -> (c_uint, f32, f32, f32) {
-    #[cfg(feature = "hostsim")]
+    #[cfg(feature = "sim")]
     {
         let n = plx_base::surface::render_scale();
         if n > 1 {
@@ -2734,7 +3137,7 @@ unsafe fn drawn_tex(
             }
         }
     }
-    #[cfg(not(feature = "hostsim"))]
+    #[cfg(not(feature = "sim"))]
     let _ = (s_bytes, s, sz, bold);
     (logical.0, logical.1 as f32, logical.2 as f32, logical.3 as f32)
 }
@@ -2824,21 +3227,24 @@ pub fn draw_text(
         };
         let (ox, oy) = p.origin(zoom);
         // Inside an ink clip the glyphs take the ink program: each fragment's coverage is cut by
-        // the clip's rounded shapes, so ONE label can wear two inks along a capsule's arc.
-        if let Some(clip) = ink_clip().filter(|_| TPROGI != 0) {
+        // the clip's rounded shapes, so ONE label can wear two inks along a capsule's arc. So do they
+        // inside the painter's rounded clip, whose slot the same program carries (the glass menu's
+        // labels are cut by the lens's arc); with no ink clip then, the ink clip is empty.
+        let inked = ink_clip().or_else(|| crate::gfx::rclip().is_some().then(InkClip::default));
+        if let Some(clip) = inked.filter(|_| TPROGI != 0) {
             if bind_ink(&clip) {
                 glUniform4fv(TLI_COL, 1, col);
                 glBindTexture(GL_TEXTURE_2D, p.tex);
-                glUniform4f(TLI_RECT, ox, oy, p.quad.w, p.quad.h);
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                let ext = crate::gfx::set_rect(TLI_RECT, ox, oy, p.quad.w, p.quad.h);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
                 return p.w;
             }
         }
         crate::gfx::use_prog(TPROG); // TL_SCREEN / TL_TEX / texture unit 0 set once at init
         glUniform4fv(TL_COL, 1, col);
         glBindTexture(GL_TEXTURE_2D, p.tex);
-        glUniform4f(TL_RECT, ox, oy, p.quad.w, p.quad.h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = crate::gfx::set_rect(TL_RECT, ox, oy, p.quad.w, p.quad.h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         p.w
     }
 }
@@ -3055,21 +3461,22 @@ pub fn draw_text_fade(
         glUniform2f(TLF_VBOT, vb0, vb1);
         glBindTexture(GL_TEXTURE_2D, p.tex);
         let (ox, oy) = p.origin(zoom);
-        glUniform4f(TLF_RECT, ox, oy, p.quad.w, p.quad.h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = crate::gfx::set_rect(TLF_RECT, ox, oy, p.quad.w, p.quad.h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         p.w
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! The RUN SPLITTER, against the real shipped cmaps.
+    //! The RUN SPLITTER, against the real shipped cmaps, and the synthetic bold's pixel arithmetic.
     //!
     //! Everything else in this module needs a `TTF_Font`, a GL context and a television, which is
     //! exactly why the chain's *decision* was factored out of its *rendering*: `split_runs_with`
     //! is pure, and the coverage it consults is a property of files this repository ships. So the
     //! half that decides which face draws which characters is gradable in `make check`, and only
-    //! the rasterization is left to the device.
+    //! the rasterization is left to the device. `embolden_row` is pure buffer arithmetic for the
+    //! same reason: what it composites is gradable here, what the panel then looks like is not.
     //!
     //! What these CANNOT see, and the reason a device capture is still required: whether the
     //! composite is aligned, hinted and snapped correctly on the panel. `cargo test` runs on
@@ -3078,6 +3485,242 @@ mod tests {
 
     use super::*;
 
+    /// **A bold run of a one-weight fallback face gets ONE raster pixel of union**, not SDL_ttf's
+    /// `ppem/10` expansion: a counter narrows by the shift instead of closing (unless it is
+    /// already one pixel wide), the run's own width does not grow — so the advance sum the label
+    /// was laid out with still matches the texture — and nothing past the run's right edge is
+    /// written.
+    #[test]
+    fn fallback_bold_unions_one_pixel_right_over_the_runs_own_width() {
+        // One row of 6 px: a 2 px stem, a 2 px counter, a 2 px stem.
+        let ink = [true, true, false, false, true, true];
+        let src: Vec<u8> = ink.iter().flat_map(|&on| [255u8, 255, 255, if on { 255 } else { 0 }]).collect();
+        let mut dst = src.clone();
+        unsafe { embolden_row(dst.as_mut_ptr(), src.as_ptr(), 6, 1) };
+        let alpha: Vec<u8> = dst.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(alpha, [255, 255, 255, 0, 255, 255], "the counter narrows to 1 px, it does not close");
+        assert_eq!(dst.len(), src.len(), "the texture is never widened");
+        assert_eq!(&dst[20..24], &[255, 255, 255, 255], "the last column is untouched");
+
+        // A hole exactly one pixel wide is the raster's floor and does close — the documented
+        // limit, pinned so a wider shift cannot be introduced without meeting it.
+        let ink = [true, false, true];
+        let src: Vec<u8> = ink.iter().flat_map(|&on| [255u8, 255, 255, if on { 255 } else { 0 }]).collect();
+        let mut dst = src.clone();
+        unsafe { embolden_row(dst.as_mut_ptr(), src.as_ptr(), 3, 1) };
+        assert_eq!(dst.chunks(4).map(|p| p[3]).collect::<Vec<_>>(), [255, 255, 255]);
+    }
+
+    /// What a run's texture looks like after [`run_weight`] and [`embolden_row`] — the two halves
+    /// `render_runs` runs together, over a stand-in row instead of a `TTF_Font`.
+    fn weighted_row(src: &[u8], px: usize, weight: c_int) -> Vec<u8> {
+        let mut dst = src.to_vec();
+        if weight > 0 {
+            unsafe { embolden_row(dst.as_mut_ptr(), src.as_ptr(), px, weight as usize) };
+        }
+        dst
+    }
+
+    fn ink_sum(row: &[u8]) -> u32 {
+        row.chunks(4).map(|p| p[3] as u32).sum()
+    }
+
+    /// **The `bold != 0` branch itself, and the face it must consult.** `run_weight` is what
+    /// `render_runs` asks once the run's face has opened (or not):
+    ///
+    /// * a bold run of a one-weight CJK face gets the pixel — and so does a regular one NOT;
+    /// * a run that fell back to the BASE face gets nothing, because that face has a real bold cut
+    ///   and would otherwise be emboldened twice (the bundled font missing from the install).
+    ///
+    /// The second half is asserted on pixels, not only on the number: the same row through the
+    /// decision and the union is heavier for bold, and byte-identical to regular when the face did
+    /// not open.
+    #[test]
+    fn a_bold_cjk_run_is_emboldened_once_and_only_when_its_own_face_opened() {
+        // The two faces a CJK run may draw with.
+        for link in [Link::Cjk, Link::Sys] {
+            assert_eq!(run_weight(link, 1, true), 1, "{link:?} bold");
+            assert_eq!(run_weight(link, 0, true), 0, "{link:?} regular");
+            assert_eq!(run_weight(link, 1, false), 0, "{link:?} bold, face missing -> base face");
+        }
+        // The base face has its own bold cut; a pictograph has no weight; the shaped links open
+        // real bold cuts of their own.
+        for link in [Link::Base, Link::Emoji, Link::Arabic, Link::Hebrew] {
+            assert_eq!(run_weight(link, 1, true), 0, "{link:?}");
+        }
+
+        // The decision reaches the pixels: one 6 px row (stem, 2 px counter, stem).
+        let ink_on = [true, true, false, false, true, true];
+        let src: Vec<u8> = ink_on.iter().flat_map(|&on| [255u8, 255, 255, if on { 255 } else { 0 }]).collect();
+        let regular = weighted_row(&src, 6, run_weight(Link::Cjk, 0, true));
+        let bold = weighted_row(&src, 6, run_weight(Link::Cjk, 1, true));
+        let fallback = weighted_row(&src, 6, run_weight(Link::Cjk, 1, false));
+        assert_eq!(regular, src, "a regular run is untouched");
+        assert!(
+            ink_sum(&bold) > ink_sum(&regular),
+            "bold is heavier: {} vs {}",
+            ink_sum(&bold),
+            ink_sum(&regular)
+        );
+        assert_eq!(bold.len(), src.len(), "the advance stays the width it was measured at");
+        assert_eq!(fallback, regular, "the base face's real bold must not be emboldened again");
+    }
+
+    #[test]
+    fn link_font_negative_caches_failed_open() {
+        let _g = plx_base::testlock::serial();
+        if link_file(Link::Sys).exists() {
+            return;
+        }
+        unsafe {
+            assert!(ttf_init(), "SDL_ttf must initialize on host");
+            let sz = (FONT_SLOTS - 1) as c_int;
+            let prev = FONTS_SYS[sz as usize].swap(std::ptr::null_mut(), Ordering::Relaxed);
+            let f1 = link_font(Link::Sys, sz, 0);
+            let cached = FONTS_SYS[sz as usize].load(Ordering::Relaxed);
+            let f2 = link_font(Link::Sys, sz, 0);
+            FONTS_SYS[sz as usize].store(prev, Ordering::Relaxed);
+            assert!(f1.is_null(), "missing fallback face must return null");
+            assert!(f2.is_null(), "cached failure must still return null");
+            assert!(
+                !cached.is_null(),
+                "failed TTF_OpenFont must store a non-null negative-cache sentinel instead of leaving the slot null"
+            );
+        }
+    }
+
+    #[test]
+    fn open_cached_font_caches_both_success_and_failure_without_retrying() {
+        let failed_slot = AtomicPtr::<u8>::new(std::ptr::null_mut());
+        let mut failed_calls = 0usize;
+        for _ in 0..3 {
+            let p = open_cached_font(&failed_slot, || {
+                failed_calls += 1;
+                std::ptr::null_mut()
+            });
+            assert!(p.is_null());
+        }
+        assert_eq!(failed_calls, 1, "a failed open must be negative-cached and never retried");
+
+        let mut sentinel_val = 42u8;
+        let expected = &mut sentinel_val as *mut u8;
+        let ok_slot = AtomicPtr::<u8>::new(std::ptr::null_mut());
+        let mut ok_calls = 0usize;
+        for _ in 0..3 {
+            let p = open_cached_font(&ok_slot, || {
+                ok_calls += 1;
+                expected
+            });
+            assert_eq!(p, expected);
+        }
+        assert_eq!(ok_calls, 1, "a successful open must be cached and never retried");
+    }
+
+    #[test]
+    fn resolve_run_face_substitutes_later_covering_chain_link_when_primary_fails() {
+        let mut sys_val = 1u8;
+        let mut emoji_val = 2u8;
+        let sys_ptr = &mut sys_val as *mut u8;
+        let emoji_ptr = &mut emoji_val as *mut u8;
+
+        // CJK fails to open, Sys covers all codepoints of "기생충" and opens.
+        let mut opened = Vec::new();
+        let res = resolve_run_face(
+            Link::Cjk,
+            "기생충",
+            |link, cp| matches!(link, Link::Cjk | Link::Sys) && (0xAC00..=0xD7A3).contains(&cp),
+            |link| {
+                opened.push(link);
+                match link {
+                    Link::Cjk => std::ptr::null_mut(),
+                    Link::Sys => sys_ptr,
+                    Link::Emoji => emoji_ptr,
+                    _ => std::ptr::null_mut(),
+                }
+            },
+        );
+        assert_eq!(res, Some((Link::Sys, sys_ptr)));
+        assert_eq!(opened, vec![Link::Cjk, Link::Sys], "must not probe non-covering Emoji link");
+        let (eff_link, _) = res.unwrap();
+        assert_eq!(run_weight(eff_link, 1, true), 1, "substituted Sys link gets CJK bold weight");
+
+        // When Sys also fails to open, resolve_run_face returns None so caller falls back to Base
+        // with resolved=false (no synthetic double-emboldening).
+        let res_none = resolve_run_face::<u8>(
+            Link::Cjk,
+            "기생충",
+            |link, cp| matches!(link, Link::Cjk | Link::Sys) && (0xAC00..=0xD7A3).contains(&cp),
+            |_| std::ptr::null_mut(),
+        );
+        assert_eq!(res_none, None);
+        assert_eq!(run_weight(Link::Base, 1, false), 0);
+    }
+
+    #[test]
+    fn resolve_run_face_prefers_full_then_highest_partial_coverage_and_never_substitutes_shaped_links() {
+        let mut sys_val = 1u8;
+        let mut emoji_val = 2u8;
+        let mut arabic_val = 3u8;
+        let sys_ptr = &mut sys_val as *mut u8;
+        let emoji_ptr = &mut emoji_val as *mut u8;
+        let arabic_ptr = &mut arabic_val as *mut u8;
+
+        // Partial coverage: "기생충‼" — Emoji covers 1 char ('‼'), Sys covers 3 chars ("기생충").
+        // Neither covers all 4, so Sys (3 hits) must beat Emoji (1 hit).
+        let res = resolve_run_face(
+            Link::Cjk,
+            "기생충‼",
+            |link, cp| match link {
+                Link::Emoji => cp == '‼' as u32,
+                Link::Sys => (0xAC00..=0xD7A3).contains(&cp),
+                Link::Arabic => true, // even if a shaped link covers everything, it must be skipped
+                _ => false,
+            },
+            |link| match link {
+                Link::Cjk => std::ptr::null_mut(),
+                Link::Emoji => emoji_ptr,
+                Link::Sys => sys_ptr,
+                Link::Arabic => arabic_ptr,
+                _ => std::ptr::null_mut(),
+            },
+        );
+        assert_eq!(res, Some((Link::Sys, sys_ptr)));
+
+        // Emoji primary fails, Sys covers '★' -> substitutes Link::Sys so callers do not apply
+        // appfont-emoji.ttf's PUA rewrite.
+        let res_emoji = resolve_run_face(
+            Link::Emoji,
+            "★",
+            |link, cp| link == Link::Sys && cp == '★' as u32,
+            |link| match link {
+                Link::Emoji => std::ptr::null_mut(),
+                Link::Sys => sys_ptr,
+                _ => std::ptr::null_mut(),
+            },
+        );
+        assert_eq!(res_emoji, Some((Link::Sys, sys_ptr)));
+
+        // Shaped primary (Arabic/Hebrew) must never fall back to an unshaped SDL2_ttf face.
+        for shaped in [Link::Arabic, Link::Hebrew] {
+            let res_shaped = resolve_run_face(
+                shaped,
+                "مرحبا",
+                |link, _| link == Link::Sys,
+                |_| sys_ptr,
+            );
+            assert_eq!(res_shaped, None, "{shaped:?} must never fall back to unshaped Sys");
+        }
+
+        // Base failure does not walk fallback links.
+        let res_base = resolve_run_face(
+            Link::Base,
+            "abc",
+            |link, _| link == Link::Sys,
+            |link| if link == Link::Base { std::ptr::null_mut() } else { sys_ptr },
+        );
+        assert_eq!(res_base, None);
+    }
+
     #[test]
     fn tracking_zero_is_the_untracked_width() {
         let s = std::ffi::CString::new("Watchlist").unwrap();
@@ -3085,6 +3728,34 @@ mod tests {
             text_width_tracked(s.as_ptr(), 20, 0, 0.0).to_bits(),
             text_width(s.as_ptr(), 20, 0).to_bits()
         );
+    }
+
+    /// `tracking_extra` is exactly what `text_width_tracked` adds: the one rule a replayed
+    /// `Measure`'s caller and the live width share, and RTL text takes none.
+    #[test]
+    fn tracking_extra_is_what_the_tracked_width_adds() {
+        let s = std::ffi::CString::new("Settings").unwrap();
+        assert_eq!(
+            text_width_tracked(s.as_ptr(), 48, 1, -0.96),
+            text_width(s.as_ptr(), 48, 1) + tracking_extra("Settings", -0.96)
+        );
+        assert_eq!(tracking_extra("Settings", -0.96), -0.96 * 7.0);
+        assert_eq!(tracking_extra("e\u{301}x", 2.0), 2.0);
+        assert_eq!(tracking_extra("\u{627}\u{644}\u{639}", -1.0), 0.0, "right-to-left is never tracked");
+        assert_eq!(tracking_extra("anything", 0.0), 0.0);
+    }
+
+    /// The CSS line box, Blink's way: a line as tall as the (rounded) font box has no half-leading,
+    /// tightening it lifts the glyphs by the floored half of the difference. At the board's
+    /// 48 px / 1.05 the baseline is 42 px under the box top (47 ascent, 59 box, 50.4 line: floor of
+    /// -4.3 is -5), which a Chrome render of `Sv2s-R1` confirms (title box top 142, baseline 184).
+    #[test]
+    fn css_cap_drop_is_the_floored_half_leading_plus_the_ascent_above_the_cap() {
+        assert_eq!(css_cap_drop(48, 59.0, 35.0), 47.0 - 35.0, "no half-leading on the font box");
+        assert_eq!(css_cap_drop(48, 57.0, 35.0), 47.0 - 1.0 - 35.0);
+        assert_eq!(css_cap_drop(48, 48.0 * 1.05, 35.0), 42.0 - 35.0);
+        // the 26/34 sentence: ascent 25, box 31, half-leading floor(1.5) = 1, baseline 26 under it
+        assert_eq!(css_cap_drop(26, 34.0, 19.0), 26.0 - 19.0);
     }
 
     #[test]
@@ -3809,6 +4480,169 @@ mod cache_policy_tests {
         assert!(background_prewarm_pending(), "the old owner's drop left the new queue alone");
         clear_background_prewarm_owned(new);
         assert!(!background_prewarm_pending(), "the current owner clears it");
+    }
+
+    fn seed_slot(cache: &mut [TCacheEntry; TCACHE], slot: usize, s: &[u8], sz: c_int, bold: c_int, hash: u64) {
+        set_entry_key(&mut cache[slot], s);
+        cache[slot].hash = hash;
+        cache[slot].klen = s.len() as u32;
+        cache[slot].sz = sz;
+        cache[slot].bold = bold;
+        cache[slot].tex = (slot as c_uint) + 1;
+    }
+
+    #[test]
+    fn tcache_index_insert_hit_collision_eviction_and_clear() {
+        let mut cache = [TCacheEntry::ZERO; TCACHE];
+        let mut idx = TCacheIndex::EMPTY;
+
+        // Place three entries whose home buckets wrap around the end of the table:
+        // bucket (TCACHE_IDX_BUCKETS - 1) and bucket 0.
+        let h_wrap_a = (TCACHE_IDX_BUCKETS - 1) as u64;
+        let h_wrap_b = ((TCACHE_IDX_BUCKETS - 1) as u64) | (1u64 << 32); // same home bucket
+        let h_next = 0u64 | (2u64 << 32); // home bucket 0 (displaced by h_wrap_b)
+        let h_same_full = h_wrap_a; // exact hash collision, different key
+
+        seed_slot(&mut cache, 0, b"alpha", 24, 0, h_wrap_a);
+        idx.insert(&cache, 0, h_wrap_a);
+        seed_slot(&mut cache, 1, b"beta", 24, 0, h_wrap_b);
+        idx.insert(&cache, 1, h_wrap_b);
+        seed_slot(&mut cache, 2, b"gamma", 28, 1, h_next);
+        idx.insert(&cache, 2, h_next);
+        seed_slot(&mut cache, 3, b"delta", 24, 0, h_same_full);
+        idx.insert(&cache, 3, h_same_full);
+
+        assert_eq!(idx.lookup(&cache, b"alpha", 24, 0, h_wrap_a), Some(0));
+        assert_eq!(idx.lookup(&cache, b"beta", 24, 0, h_wrap_b), Some(1));
+        assert_eq!(idx.lookup(&cache, b"gamma", 28, 1, h_next), Some(2));
+        assert_eq!(idx.lookup(&cache, b"delta", 24, 0, h_same_full), Some(3));
+        assert_eq!(idx.lookup(&cache, b"alpha", 28, 0, h_wrap_a), None);
+        assert_eq!(idx.lookup(&cache, b"missing", 24, 0, h_wrap_a), None);
+
+        // Evict the head of the wrap-around probe chain (`alpha` at slot 0):
+        // backshift-delete must keep `beta`, `gamma`, and `delta` reachable.
+        idx.remove(&cache, 0, h_wrap_a);
+        cache[0] = TCacheEntry::ZERO;
+        assert_eq!(idx.lookup(&cache, b"alpha", 24, 0, h_wrap_a), None);
+        assert_eq!(idx.lookup(&cache, b"beta", 24, 0, h_wrap_b), Some(1));
+        assert_eq!(idx.lookup(&cache, b"gamma", 28, 1, h_next), Some(2));
+        assert_eq!(idx.lookup(&cache, b"delta", 24, 0, h_same_full), Some(3));
+
+        // Evict middle entry (`beta` at slot 1) as well.
+        idx.remove(&cache, 1, h_wrap_b);
+        cache[1] = TCacheEntry::ZERO;
+        assert_eq!(idx.lookup(&cache, b"beta", 24, 0, h_wrap_b), None);
+        assert_eq!(idx.lookup(&cache, b"gamma", 28, 1, h_next), Some(2));
+        assert_eq!(idx.lookup(&cache, b"delta", 24, 0, h_same_full), Some(3));
+
+        // Clear drops everything.
+        idx.clear();
+        assert_eq!(idx.lookup(&cache, b"gamma", 28, 1, h_next), None);
+        assert_eq!(idx.lookup(&cache, b"delta", 24, 0, h_same_full), None);
+
+        // Guarded fallback: even if all buckets contain unrelated occupied slots, lookup finds
+        // an entry in `cache` cleanly.
+        idx.buckets.fill(2);
+        assert_eq!(idx.lookup(&cache, b"delta", 24, 0, h_same_full), Some(3));
+    }
+
+    #[test]
+    fn cap_memo_caches_by_size_and_weight_and_clears() {
+        let mut memo = CapMemo::EMPTY;
+        assert_eq!(memo.get(28, 0), None);
+        memo.insert(28, 0, (34.0, 4.0, 24.0));
+        memo.insert(28, 1, (35.0, 3.0, 25.0));
+        assert_eq!(memo.get(28, 0), Some((34.0, 4.0, 24.0)));
+        assert_eq!(memo.get(28, 1), Some((35.0, 3.0, 25.0)));
+        assert_eq!(memo.get(32, 0), None);
+
+        // Exceeding TCACHE_CAP_MEMO_SLOTS replaces oldest entries without panic.
+        for i in 0..(TCACHE_CAP_MEMO_SLOTS + 4) {
+            let sz = 10 + i as c_int;
+            memo.insert(sz, 0, ((sz + 4) as f32, 1.0, sz as f32));
+        }
+        assert_eq!(
+            memo.get(10 + (TCACHE_CAP_MEMO_SLOTS + 3) as c_int, 0),
+            Some((
+                (14 + TCACHE_CAP_MEMO_SLOTS + 3) as f32,
+                1.0,
+                (10 + TCACHE_CAP_MEMO_SLOTS + 3) as f32,
+            ))
+        );
+
+        memo.clear();
+        assert_eq!(memo.get(28, 0), None);
+        assert_eq!(memo.get(10 + (TCACHE_CAP_MEMO_SLOTS + 3) as c_int, 0), None);
+
+        // Uninitialized TEXT_OK == 0 returns the fallback without polluting TCACHE_CAP_MEMO.
+        let _g = plx_base::testlock::serial();
+        unsafe {
+            let prev_ok = *addr_of!(TEXT_OK);
+            let prev_memo = *addr_of!(TCACHE_CAP_MEMO);
+            TEXT_OK = 0;
+            (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).clear();
+            assert_eq!(text_height(20, 0), 20.0);
+            assert_eq!(text_cap_band(20, 0), (3.0, 18.0));
+            assert_eq!((&*addr_of!(TCACHE_CAP_MEMO)).get(20, 0), None);
+            TEXT_OK = prev_ok;
+            TCACHE_CAP_MEMO = prev_memo;
+        }
+    }
+
+    #[test]
+    fn text_height_and_cap_band_share_cap_memo_without_touching_tcache() {
+        let _g = plx_base::testlock::serial();
+        let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
+        let path = CString::new(pkg.join("appfont.ttf").into_os_string().into_encoded_bytes()).unwrap();
+        unsafe {
+            assert!(ttf_init(), "SDL_ttf must initialize on host");
+            let prev_ok = *addr_of!(TEXT_OK);
+            let prev_tprog = *addr_of!(TPROG);
+            let prev_memo = *addr_of!(TCACHE_CAP_MEMO);
+            let prev_clock = *addr_of!(TCLOCK);
+            let before_tex = (&*addr_of!(TCACHE_A)).iter().filter(|e| e.tex != 0).count();
+            let prev_font = FONTS[22].load(Ordering::Relaxed);
+            let f = TTF_OpenFont(path.as_ptr(), 22);
+            assert!(!f.is_null(), "shipped appfont.ttf opens at size 22");
+            FONTS[22].store(f, Ordering::Relaxed);
+            TEXT_OK = 1;
+            TPROG = 1; // Simulate active GL renderer; metrics must still stay off text_tex / TCACHE_A.
+            (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).clear();
+
+            let h = text_height(22, 0);
+            assert!(h > 0.0);
+            let memo_entry = (&*addr_of!(TCACHE_CAP_MEMO))
+                .get(22, 0)
+                .expect("text_height populates shared TCACHE_CAP_MEMO");
+            assert_eq!(memo_entry.0, h);
+
+            let band = text_cap_band(22, 0);
+            assert_eq!(band, (memo_entry.1, memo_entry.2));
+            assert_eq!(*addr_of!(TCLOCK), prev_clock, "metrics must not touch TCACHE_A / text_tex");
+            let after_tex = (&*addr_of!(TCACHE_A)).iter().filter(|e| e.tex != 0).count();
+            assert_eq!(after_tex, before_tex, "metrics must not populate TCACHE_A");
+
+            // Warm idle populates TCACHE_CAP_MEMO on a face's first chunk.
+            let warm_sz = WARM_SIZES[0];
+            let prev_warm_font = FONTS[warm_sz as usize].load(Ordering::Relaxed);
+            let wf = TTF_OpenFont(path.as_ptr(), warm_sz);
+            assert!(!wf.is_null());
+            FONTS[warm_sz as usize].store(wf, Ordering::Relaxed);
+            (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).clear();
+            reset_font_warm_for_test();
+            assert_eq!(warm_fonts_idle(0, || 0), 1);
+            assert!(
+                (&*addr_of!(TCACHE_CAP_MEMO)).get(warm_sz, 0).is_some(),
+                "first warm chunk must populate TCACHE_CAP_MEMO"
+            );
+            reset_font_warm_for_test();
+
+            FONTS[warm_sz as usize].store(prev_warm_font, Ordering::Relaxed);
+            FONTS[22].store(prev_font, Ordering::Relaxed);
+            TEXT_OK = prev_ok;
+            TPROG = prev_tprog;
+            TCACHE_CAP_MEMO = prev_memo;
+        }
     }
 }
 

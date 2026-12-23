@@ -71,12 +71,12 @@
 //! catalog through a `LocaleContext` built from its tag (the way `LintLang` builds its labels), never from
 //! `i18n::current()`.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use plx_machine::machine::Measure;
-use plx_platform::i18n::{msg, LocaleContext, Preference};
+use plx_os::i18n::{msg, LocaleContext, Preference};
 use plx_ui::consts::SAFE;
 use plx_ui::fmt::KICKER_SEPARATOR;
 use plx_ui::Rect;
@@ -120,10 +120,10 @@ pub fn metrics(measure: &dyn Measure, langs: &[super::lint::LintLang]) -> Vec<Me
     for lang in langs {
         // Exhaustive destructuring makes a new compiler label require a corpus decision.
         let AppLabels { tab_info, tab_chapters, next_episode, next_seconds, watch_credits,
-            skip_intro, skip_credits, from_beginning, go_to_show, go_to_movie, commands } = &lang.labels;
+            skip_intro, watch_intro, skip_credits, from_beginning, go_to_show, go_to_movie, commands } = &lang.labels;
         let mut strings: Vec<(String, String)> = [
             ("label.info", tab_info), ("label.chapters", tab_chapters), ("next", next_episode),
-            ("credits", watch_credits), ("skip.intro", skip_intro), ("skip.credits", skip_credits),
+            ("credits", watch_credits), ("skip.intro", skip_intro), ("watch.intro", watch_intro), ("skip.credits", skip_credits),
             ("from_beginning", from_beginning), ("go_to_show", go_to_show), ("go_to_movie", go_to_movie),
         ].into_iter().map(|(role, text)| (role.to_owned(), text.clone())).collect();
         strings.extend(commands.iter().map(|(role, text)| (format!("command.{role}"), text.clone())));
@@ -131,7 +131,7 @@ pub fn metrics(measure: &dyn Measure, langs: &[super::lint::LintLang]) -> Vec<Me
         if let Some(locale) = locale_of(lang.tag) {
             for digit in 1..=9 {
                 strings.push((format!("chapter.{digit}"), msg::widgets_chapters_number_in(&locale, repdigit(digit, CHAPTER_DIGITS))));
-                let ordinal = msg::core_episode_ordinal_in(&locale, repdigit(digit, EPISODE_DIGITS), repdigit(digit, SEASON_DIGITS));
+                let ordinal = msg::core_episode_ordinal_in(&locale, &repdigit(digit, EPISODE_DIGITS).to_string(), &repdigit(digit, SEASON_DIGITS).to_string());
                 strings.push((format!("kicker.{digit}"), format!("{ordinal}{KICKER_SEPARATOR}")));
             }
         }
@@ -172,9 +172,8 @@ pub(super) fn check(cx: &LangCtx<'_>, out: &mut Vec<Finding>) {
             texts: &texts,
         };
         let mut found = Vec::new();
-        scan.layout(state.state, SkipKind::Intro, &mut found);
-        if let Some(credits) = state.state.skip_alt.as_deref() {
-            scan.layout(credits, SkipKind::Credits, &mut found);
+        for (kind, layout) in state.state.skip_variants() {
+            scan.layout(layout, kind, &mut found);
         }
         out.extend(found);
     }
@@ -224,6 +223,7 @@ struct Texts<'a> {
     tag: &'static str,
     measure: &'a dyn Measure,
     locale: OnceCell<Option<LocaleContext>>,
+    end_times: RefCell<BTreeMap<i32, (String, f32)>>,
 }
 
 impl<'a> Texts<'a> {
@@ -233,6 +233,7 @@ impl<'a> Texts<'a> {
             tag: cx.lang.tag,
             measure: cx.measure,
             locale: OnceCell::new(),
+            end_times: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -240,6 +241,33 @@ impl<'a> Texts<'a> {
     /// hand): its numbered strings are then not checked.
     fn locale(&self) -> Option<&LocaleContext> {
         self.locale.get_or_init(|| locale_of(self.tag)).as_ref()
+    }
+
+    /// Widest combined clock for this language, checking both TV clock settings.
+    fn widest_end_time(&self, size: i32) -> Option<(String, f32)> {
+        if let Some(sample) = self.end_times.borrow().get(&size) {
+            return Some(sample.clone());
+        }
+        let preference = self.locale()?.preference();
+        let measure = self.measure;
+        let bold = clocks::REMAINING_BOLD;
+        let remaining = clocks::widest_clock(measure, size, bold, true);
+        let minute = 10 * clocks::widest_digit(measure, size, bold, 0..=5)
+            + clocks::widest_digit(measure, size, bold, 0..=9);
+        let run = clocks::end_time_run(size);
+        let mut widest = (String::new(), 0.0);
+        for clock in ["12", "24"] {
+            let locale = LocaleContext::resolve(preference, None, None, Some(clock), None);
+            for hour in 0..24 {
+                let time = locale.time_of_day([hour, minute as i32]).expect("valid civil time");
+                let width = run.width(measure, &[remaining.as_str(), time.as_str()]);
+                if width > widest.1 {
+                    widest = (format!("{remaining} \u{b7} {time}"), width);
+                }
+            }
+        }
+        self.end_times.borrow_mut().insert(size, widest.clone());
+        Some(widest)
     }
 
     /// The widest string `kind` can show for `bind`, at `size` in any weight of `bolds`, and its width.
@@ -274,8 +302,8 @@ impl<'a> Texts<'a> {
                     .map(|d| {
                         let ordinal = msg::core_episode_ordinal_in(
                             locale,
-                            repdigit(d, EPISODE_DIGITS),
-                            repdigit(d, SEASON_DIGITS),
+                            &repdigit(d, EPISODE_DIGITS).to_string(),
+                            &repdigit(d, SEASON_DIGITS).to_string(),
                         );
                         format!("{ordinal}{KICKER_SEPARATOR}")
                     })
@@ -521,7 +549,10 @@ fn obstacles(layout: &CompiledState, skip: SkipKind) -> Vec<(String, Rect)> {
                 found.push(("up_next.credits".to_owned(), rects.credits));
                 found.push(("up_next.next".to_owned(), rects.next));
             }
-            DrawOp::SkipPill { rects } => found.push(("skip".to_owned(), rects[skip as usize])),
+            DrawOp::SkipPill { rects, watch } => {
+                found.push(("skip".to_owned(), rects[skip as usize]));
+                if watch[skip as usize].w > 0.0 { found.push(("watch".to_owned(), watch[skip as usize])); }
+            }
             _ => {}
         }
     }
@@ -559,7 +590,7 @@ struct Scan<'a, 'b> {
 }
 
 impl Scan<'_, '_> {
-    /// Judge every app text of `layout` (the state, or its credits layout) and push the findings `found` does
+    /// Judge every app text of `layout` (one marker-face layout) and push the findings `found` does
     /// not hold yet.
     fn layout(&self, layout: &CompiledState, skip: SkipKind, found: &mut Vec<Finding>) {
         let obstacles = obstacles(layout, skip);
@@ -667,10 +698,11 @@ impl Scan<'_, '_> {
             measured,
             room,
         });
-        let own = if skip == SkipKind::Credits {
-            format!("{} (credits layout)", control.id)
-        } else {
-            control.id.clone()
+        let own = match skip {
+            SkipKind::Intro => control.id.clone(),
+            SkipKind::Credits => format!("{} (credits layout)", control.id),
+            SkipKind::WatchIntro => format!("{} (watch intro layout)", control.id),
+            SkipKind::WatchCredits => format!("{} (watch credits layout)", control.id),
         };
         ctx.rects.push(named(&own, control.rect));
         ctx.rects.push(named(
@@ -783,6 +815,15 @@ impl Scan<'_, '_> {
             };
             self.judge_text(&op, string, measured, limits, skip, found);
         }
+        if let Some((lane, (string, measured))) = rects.end_time.and_then(|lane| {
+            self.texts.widest_end_time(size).map(|sample| (lane, sample))
+        }) {
+            let rect = lane.rect;
+            let mut limits = clock_limits(rect, Grows::Left, obstacles, ends.then_some((elapsed, rects.elapsed)));
+            limits.push(Limit { room: rect.w, bound: Bound::Box });
+            let op = TextOp { pointer, rect, bind: "playbar end time", size, site: Site::Band };
+            self.judge_text(&op, string, measured, limits, skip, found);
+        }
     }
 
     /// Judge `string`, `measured` wide, against the tightest of `limits` and push its finding if it does not
@@ -832,10 +873,11 @@ impl Scan<'_, '_> {
             measured,
             room: tightest,
         });
-        let own = if skip == SkipKind::Credits {
-            "text (credits layout)"
-        } else {
-            "text"
+        let own = match skip {
+            SkipKind::Intro => "text",
+            SkipKind::Credits => "text (credits layout)",
+            SkipKind::WatchIntro => "text (watch intro layout)",
+            SkipKind::WatchCredits => "text (watch credits layout)",
         };
         ctx.rects.push(named(own, op.rect));
         // the limits the text reaches, nearest first; for a margin, the one it is close to
@@ -1009,16 +1051,16 @@ mod tests {
     use super::super::compile::{compile, CompileCtx};
     use super::super::lint::testing::{apply, assert_case, Base};
     use super::super::lint::{lint, lint_with, LintLang, LintOptions};
-    use super::super::parse::parse;
+    use super::super::fixtures::parse;
     use super::super::schema::size_rung;
-    use super::super::BUILTIN_CLASSIC;
+    use super::super::CLASSIC_HUD;
     use super::*;
 
-    const REFERENCE: &str = include_str!("fixtures/reference.plxhud.json");
-    const MINIMAL: &str = include_str!("fixtures/minimal.plxhud.json");
-    const HERO: &str = include_str!("fixtures/hero-center.plxhud.json");
-    const TABS: &str = include_str!("fixtures/tabs.plxhud.json");
-    const PALETTE: &str = include_str!("fixtures/palette.plxhud.json");
+    const REFERENCE: &str = include_str!("fixtures/reference/hud.json");
+    const MINIMAL: &str = include_str!("fixtures/minimal/hud.json");
+    const HERO: &str = include_str!("fixtures/hero-center/hud.json");
+    const TABS: &str = include_str!("fixtures/tabs/hud.json");
+    const PALETTE: &str = include_str!("fixtures/palette/hud.json");
 
     const KICKER: &str = "/layout/block/0/cells/0/vstack/cells/0/text";
     const INFO_KICKER: &str = "/layout/block/6/cells/1/vstack/cells/0/text";
@@ -1089,7 +1131,7 @@ mod tests {
         )
     }
 
-    /// Every text finding of `lint_with` on `text` in all eleven languages.
+    /// Every text finding of `lint_with` on `text` in all fifteen languages.
     fn text_findings(text: &str, skew: f32) -> Vec<Finding> {
         lint_with(
             text,
@@ -1143,9 +1185,9 @@ mod tests {
     #[test]
     fn classic_and_the_fixtures_have_no_text_findings_in_any_language() {
         let langs = LintLang::shipped();
-        assert_eq!(langs.len(), 11);
+        assert_eq!(langs.len(), 15);
         for (name, text) in [
-            ("classic", BUILTIN_CLASSIC),
+            ("classic", CLASSIC_HUD),
             ("reference", REFERENCE),
             ("minimal", MINIMAL),
             ("hero-center", HERO),
@@ -1187,7 +1229,7 @@ mod tests {
             .filter(|f| f.pointer == CHAPTERS_LABEL)
             .map(|f| f.ctx.lang.clone())
             .collect();
-        assert_eq!(tags.len(), 11, "{tags:?}");
+        assert_eq!(tags.len(), 15, "{tags:?}");
         // ... and the clock is the same in all of them, so its finding collapsed to one.
         let clocks: Vec<_> = found.iter().filter(|f| f.pointer == CLOCK).collect();
         assert!(clocks.iter().all(|f| f.ctx.lang.is_none()), "{clocks:?}");
@@ -1370,7 +1412,7 @@ mod tests {
         );
     }
 
-    /// The label is the language's: each of the eleven languages names its own, and a language whose button fits
+    /// The label is the language's: each of the fifteen languages names its own, and a language whose button fits
     /// is silent (a pill or button is judged by its own rect, not by a fixed list of languages).
     #[test]
     fn a_button_past_its_vstack_is_found_in_the_languages_it_is_wider_in() {
@@ -1379,7 +1421,7 @@ mod tests {
         let tags: BTreeSet<&str> = found.iter().filter_map(|f| f.ctx.lang.as_deref()).collect();
         assert_eq!(
             tags.len(),
-            11,
+            15,
             "the button outgrows 200 px in every shipped language: {tags:?}"
         );
         assert!(
@@ -1435,10 +1477,10 @@ mod tests {
             .filter(|f| f.pointer == FALLBACK)
             .map(|f| f.ctx.lang.clone().unwrap())
             .collect();
-        assert_eq!(fallback.len(), 11, "{fallback:?}");
+        assert_eq!(fallback.len(), 15, "{fallback:?}");
         assert_eq!(
             found.iter().filter(|f| f.pointer == FALLBACK).count(),
-            11,
+            15,
             "{found:?}"
         );
     }
@@ -1468,7 +1510,7 @@ mod tests {
     fn the_widest_weight_a_text_can_draw_is_the_one_measured() {
         // The classic's kicker is bold in an episode state and plain otherwise: the prefix is only checked
         // in the episode states, and the width reported is the bold one.
-        let found = in_en(BUILTIN_CLASSIC, 1e9);
+        let found = in_en(CLASSIC_HUD, 1e9);
         let fact = found
             .iter()
             .find(|f| f.pointer == KICKER)
@@ -1491,7 +1533,7 @@ mod tests {
     fn the_credits_layout_of_a_skip_state_is_checked_too() {
         // Narrow the band until the kicker's room is between the two Skip pills: the intro pill leaves it
         // enough, the credits pill (wider, in German) does not.
-        let tight = BUILTIN_CLASSIC.replace("\"x_inset\": 0", "\"x_inset\": 590");
+        let tight = CLASSIC_HUD.replace("\"x_inset\": 0", "\"x_inset\": 590");
         let de = LintLang::for_tag("de").unwrap();
         let found = check_in(&tight, &de, &ShippedMeasure, 0.0);
         let skip: Vec<_> = found
@@ -1525,6 +1567,7 @@ mod tests {
             tag: lang.tag,
             measure,
             locale: OnceCell::new(),
+            end_times: RefCell::new(BTreeMap::new()),
         }
     }
 

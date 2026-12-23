@@ -5,7 +5,7 @@
 //!
 //! This was one 3600-line file; it is now a directory so that a layout can be swapped without
 //! touching the rules, and so that the draw path reads no player global (the localized labels it draws go through
-//! `plx_platform::i18n`, [`classic::tab_labels`] among them):
+//! `plx_os::i18n`, [`classic::tab_labels`] among them):
 //!
 //! | module | what it is |
 //! |---|---|
@@ -16,6 +16,7 @@
 //! | [`geometry`] | the focus GROUPS ([`geometry::GROUP_SCRUB`] ..), [`geometry::HudGeometry`] and [`geometry::RowAnchor`]: what a layout reports back to focus, the pointer, the overscan audit and the stand-ins |
 //! | [`command`] | [`command::HudCommand`], the closed vocabulary of things a control asks the app to do, with its app-owned enabled predicates, and classic's five discs as controls |
 //! | [`classic`] | the transport's primitives and `builtin:classic`'s constants: the draws the renderer calls (scrim, title, playbar, clocks, scrub preview), the three the trailer calls (scrim, title, playbar), the failure read-out, `ROW_ANCHOR`; the tab pills are the renderer's. The arrangement is the compiled package's |
+//! | [`live`] | the live banner (Live TV PR4): its words ([`live::words`]), its paint, its fade, and the `layout.live` it stands on |
 //! | [`loaded`] | a package parsed and compiled once, never in the draw ([`loaded::LoadedHud`]), and the production [`AppLabels`](crate::hud_format::compile::AppLabels) constructor over a passed-in locale |
 //! | [`render`] | the renderer: it draws a [`Compiled`](crate::hud_format::compile::Compiled) package's state through the shared widgets; `builtin:classic` is the embedded package it draws |
 //! | [`travel`] | [`travel::order`]: the order vertical focus travel follows, the order the layout draws |
@@ -28,6 +29,7 @@ pub mod caption_rise;
 pub mod classic;
 pub mod command;
 pub mod geometry;
+pub mod live;
 pub mod loaded;
 pub mod model;
 pub mod motion;
@@ -43,7 +45,7 @@ use plx_machine::machine::Measure;
 // shared with the synthesized ASS header (plan `libass-text-subs` §2.5, PR 5a).
 pub use plx_media::player::text_style::{HudBand, CAPSULE_BOTTOM_Y};
 use plx_media::player::text_style::{
-    position_lift, size_scale, wrap_width, CAPTION_ANCHOR_LINES, CAPTION_FACE, CAPTION_FLOOR_Y,
+    self, position_lift, size_scale, wrap_width, TextStyle, CAPTION_ANCHOR_LINES, CAPTION_FACE, CAPTION_FLOOR_Y,
     CAPTION_INK_CLEARANCE, CAPTION_LINE_PITCH, CAPTION_TEXT_INSET, SUB_BASE_Y,
 };
 pub use state::*;
@@ -110,25 +112,168 @@ fn caption_geometry_for_block(
     block_h: f32,
 ) -> (f32, f32, f32) {
     let scale = size_scale(size);
-    let rise = if hud_up { HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), block_h) } else { 0.0 };
-    let baseline = (if hud_up { band.ceil_y } else { SUB_BASE_Y }) - position_lift(position) - rise;
-    let floor = if hud_up { band.ceil_y } else { CAPTION_FLOOR_Y };
+    // With the HUD up a pick below Low lifts to the same limit Low does (`HudBand::rest_limit`).
+    let baseline = if hud_up {
+        let rest = band.rest_limit(position);
+        rest - HudBand::clear_rise(band.rise_for(position), rest, block_h)
+    } else {
+        SUB_BASE_Y - position_lift(position)
+    };
+    // ...and with the HUD down may reach under the screen margin, down to its own baseline
+    let floor = if hud_up { band.ceil_y } else { CAPTION_FLOOR_Y.max(baseline) };
     (scale, baseline, floor)
 }
 
-fn draw_caption_block(lines: &[String], lay: &CaptionLayout, model: &HudModel) {
-    let cx = SCR_W * 0.5;
-    let ink = subtitle_ink(model); // white unless the viewer picked a dimmer tone (track menu)
-    let outline = theme::scrim_black(0.85);
-    let p = Painter::root();
-    for (i, ln) in lines.iter().enumerate() {
-        let top = lay.line_top(i);
-        if let Ok(cs) = CString::new(ln.as_str()) {
-            // dark outline (4 offsets) then the bold caption in its tone — legible over any scene
-            for (dx, dy) in [(-2.0f32, 0.0f32), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-                p.text(cs.as_ptr(), cx + dx, top + CAPTION_TEXT_INSET + dy, lay.face, outline, 1, 1);
+/// The viewer's picks a caption sample is drawn in: the subtitle style page's six rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplePicks {
+    pub size: plx_plex::plex::session::SubtitleSize,
+    pub position: plx_plex::plex::session::SubtitlePosition,
+    /// The colour pick itself: the sample tints a grey at draw time, as the player does.
+    pub tone: plx_plex::plex::session::SubtitleTone,
+    /// The face as the subtitles draw it ([`text_style::drawn_font`]), which the caller resolves from the
+    /// set's face reading: the box is sized for it, as libass sizes its box for the face it draws.
+    pub font: plx_plex::plex::session::SubtitleFont,
+    pub edge: plx_plex::plex::session::SubtitleEdge,
+    pub background: plx_plex::plex::session::SubtitleBackground,
+}
+
+impl SamplePicks {
+    /// The synthesized header's style for these picks, whose numbers the sample is drawn by.
+    pub fn style(&self) -> TextStyle {
+        TextStyle {
+            size: self.size,
+            position: self.position,
+            tone: plx_media::player::text_style::header_tone(self.tone),
+            font: self.font,
+            edge: self.edge,
+            background: self.background,
+        }
+    }
+}
+
+/// A sample plain-text caption as the player places one with the transport down: `text` (wrapped as a
+/// cue is) in the viewer's picks, the bottom of its last line box the Position's gap above the bottom
+/// edge. Settings' subtitle style page draws it over its sample pictures through `p`, so it fades with
+/// the page. Unlike [`draw_subtitle_message`] it is never shrunk towards the screen's margin: a
+/// synthesized text track (libass) is not either, at any gap.
+///
+/// Its edge and box are the synthesized style's ([`TextStyle::edges`]), drawn as libass draws them: the
+/// box first, one rectangle behind the whole cue ([`TextStyle::box_rows`], as wide as the widest line
+/// plus the padding each side), then the drop shadow (the outlined letters, offset down and right), then
+/// the outline, then the letters. Under a box there is no shadow, as libass draws none (#657). At the
+/// lowest Positions a box raises the cue onto it, as the style's margin does ([`TextStyle::bottom_margin_v`]).
+///
+/// A face other than Inter is drawn through the text facade (`plx_gfx::caption_run`) from the very file
+/// the subtitles use, at the em that gives Inter Bold's cap height at this size (the libass style's own
+/// rule, `text_style::font_size_for`), on the baseline libass gives that face in the line box: Inter's, raised
+/// by [`text_style::baseline_rise`] (Arimo's stands higher, LG Display's lower). A face whose file is missing (LG Display off
+/// the television) draws Inter, as the subtitles then do, and so does a sample holding a letter the face
+/// does not map (`caption_run` reads its cmap), where libass would fall back to Inter for that letter. A recording
+/// walk (the Settings push's prewarm, `Screen::draw_warm`) submits nothing, so it does no face work: it records Inter's
+/// lines, the text it warms.
+pub fn draw_caption_sample(p: Painter, text: &str, picks: &SamplePicks, measure: &dyn Measure) {
+    let scale = size_scale(picks.size);
+    let lines = caption_wrap(text, scale, measure);
+    if lines.is_empty() {
+        return;
+    }
+    let style = picks.style();
+    let raise = (style.bottom_margin_v() - text_style::bottom_margin_v(picks.position)) as f32;
+    let baseline = SUB_BASE_Y - position_lift(picks.position) - raise;
+    let lay = caption_layout(lines.len(), scale, baseline, SCR_H);
+    let rise = text_style::baseline_rise(scale, picks.font);
+    let runs = sample_face_file(picks.font).filter(|_| !p.is_recording()).and_then(|path| {
+        let face = text_style::FontFace::of(picks.font);
+        let px = (lay.face as f64 * text_style::INTER_CAP_EM / face.cap_em).round() as i32;
+        lines.iter().map(|line| plx_gfx::caption_run::caption_run(&path, px, line)).collect::<Option<Vec<_>>>()
+    });
+    let edges = style.edges();
+    if let (Some(boxed), Some((top, bottom))) = (edges.boxed, style.box_rows(lines.len())) {
+        let widest = match &runs {
+            Some(runs) => runs.iter().map(|run| run.w as f32).fold(0.0, f32::max),
+            None => lines.iter().map(|line| measure.width_str(line, lay.face, true)).fold(0.0, f32::max),
+        };
+        let w = (widest + 2.0 * boxed.pad as f32).round();
+        let ground = theme::scrim_black(boxed.opacity);
+        p.rect(Rect::new(((SCR_W - w) * 0.5).round(), top.round(), w, (bottom - top).round()), 0.0, ground, ground, 0.0);
+    }
+    let stamp = |dx: f32, dy: f32, color: [f32; 4]| match &runs {
+        Some(runs) => {
+            for (i, run) in runs.iter().enumerate() {
+                let base = lay.line_top(i) + CAPTION_TEXT_INSET + (text_style::INTER_BOLD_HHEA_ASCENT_EM * lay.face as f32).ceil() - rise;
+                let r = Rect::new(((SCR_W - run.w as f32) * 0.5).round(), base - run.ascent as f32, run.w as f32, run.h as f32);
+                p.tex_premultiplied(run.tex, Rect::new(r.x + dx, r.y + dy, r.w, r.h), color);
             }
-            p.text(cs.as_ptr(), cx, top + CAPTION_TEXT_INSET, lay.face, ink, 1, 1);
+        }
+        None => stamp_caption_lines(p, &lines, &lay, dx, dy, color),
+    };
+    let edge = theme::scrim_black(text_style::EDGE_OPACITY);
+    let ring = outline_offsets(edges.outline as f32);
+    if edges.shadow > 0.0 {
+        let fall = edges.shadow as f32;
+        for &(dx, dy) in ring.iter().chain(std::iter::once(&(0.0, 0.0))) {
+            stamp(dx + fall, dy + fall, edge);
+        }
+    }
+    for &(dx, dy) in &ring {
+        stamp(dx, dy, edge);
+    }
+    stamp(0.0, 0.0, subtitle_ink_for(picks.tone));
+}
+
+/// The offsets a caption's outline of `width` px is stamped at: none for no outline, the four axis
+/// offsets for the thin one (every build's), and for a thicker one the diagonals and the half-width axis
+/// too, so its corners are round and its inside has no gap.
+fn outline_offsets(width: f32) -> Vec<(f32, f32)> {
+    if width <= 0.0 {
+        return Vec::new();
+    }
+    let mut ring = vec![(-width, 0.0), (width, 0.0), (0.0, -width), (0.0, width)];
+    if width > text_style::OUTLINE_PX as f32 {
+        let d = (width * std::f32::consts::FRAC_1_SQRT_2).round();
+        let h = (width * 0.5).round();
+        ring.extend([(-d, -d), (d, -d), (-d, d), (d, d), (-h, 0.0), (h, 0.0), (0.0, -h), (0.0, h)]);
+    }
+    ring
+}
+
+/// The face file a subtitle font draws from, for the subtitle style preview; `None` for Inter, which the
+/// app's own text renderer draws.
+fn sample_face_file(font: plx_plex::plex::session::SubtitleFont) -> Option<std::path::PathBuf> {
+    use plx_media::player::text_style::{FaceFiles, FontFace};
+    match FontFace::of(font).files {
+        FaceFiles::Builtin => None,
+        FaceFiles::Bundled(files) => files.first().map(|file| plx_base::paths::in_app_dir(file)),
+        FaceFiles::System(path) => Some(std::path::PathBuf::from(path)),
+    }
+}
+
+fn draw_caption_block(lines: &[String], lay: &CaptionLayout, model: &HudModel) {
+    // white unless the viewer picked another tone (Settings, track menu)
+    draw_caption_lines(Painter::root(), lines, lay, subtitle_ink(model));
+}
+
+fn draw_caption_lines(p: Painter, lines: &[String], lay: &CaptionLayout, ink: [f32; 4]) {
+    // dark outline (4 offsets) then the bold caption in its tone — legible over any scene
+    let outline = theme::scrim_black(text_style::EDGE_OPACITY);
+    for (i, ln) in lines.iter().enumerate() {
+        let one = std::slice::from_ref(ln);
+        let lay = CaptionLayout { top: lay.line_top(i), ..*lay };
+        for (dx, dy) in outline_offsets(text_style::OUTLINE_PX as f32) {
+            stamp_caption_lines(p, one, &lay, dx, dy, outline);
+        }
+        stamp_caption_lines(p, one, &lay, 0.0, 0.0, ink);
+    }
+}
+
+/// The caption's lines in Inter Bold, centred, each `(dx, dy)` off its place, in `color`: one stamp of
+/// an outline, a shadow or the letters.
+fn stamp_caption_lines(p: Painter, lines: &[String], lay: &CaptionLayout, dx: f32, dy: f32, color: [f32; 4]) {
+    let cx = SCR_W * 0.5;
+    for (i, ln) in lines.iter().enumerate() {
+        if let Ok(cs) = CString::new(ln.as_str()) {
+            p.text(cs.as_ptr(), cx + dx, lay.line_top(i) + CAPTION_TEXT_INSET + dy, lay.face, color, 1, 1);
         }
     }
 }
@@ -211,12 +356,17 @@ fn caption_layout(lines: usize, scale: f32, baseline: f32, floor: f32) -> Captio
 }
 
 /// **The highest `controls_top_y` a HUD may report**: the top at which a caption block of
-/// [`CAPTION_ANCHOR_LINES`] lines at the largest `SubtitleSize` and the highest `SubtitlePosition`
+/// [`CAPTION_ANCHOR_LINES`] lines at the largest NAMED `SubtitleSize` (Huge, 180 %) and the highest `SubtitlePosition`
 /// still fits between [`SAFE`]'s top and the baseline [`caption_geometry_for`] lifts it to. A band
 /// whose row top is above it would push that block off the safe area. Computed from the shared
 /// `size_scale`, `position_lift` and `caption_layout`, so it follows them, and rounded UP to a whole
 /// pixel so the bound is never optimistic. A plain fn on purpose: a lazy static would be a new
 /// global. Not a `MAX_*` constant, so `ci/list-caps.ini` has nothing to classify.
+///
+/// A size the style page sets above Huge (to `SubtitleSize::MAX_PX`, 72 px) is not what this bound
+/// promises: under a band at the bound such a block is held on the screen by the layout's own fit and
+/// the lift's clamp, not inside `SAFE` (`a_size_above_huge_stays_on_screen_at_the_bound`). Raising the
+/// bound to it would fail every HUD package whose control row sits between the two tops.
 pub fn min_controls_top_y() -> f32 {
     use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
     let scale = SubtitleSize::LADDER.iter().map(|&s| size_scale(s)).fold(0.0, f32::max);
@@ -226,9 +376,9 @@ pub fn min_controls_top_y() -> f32 {
     (SAFE.y + height + raise + CAPTION_INK_CLEARANCE).ceil()
 }
 
-/// The ink both subtitle draws use this frame: the viewer's tone ([`HudModel::sub_tone`])
-/// resolved on [`theme::SUBTITLE_INKS`]. A rung the table does not have is white, never a
-/// neighbour.
+/// The ink the client's own drawn caption text takes this frame (the fault message, the sidecar
+/// failure notice): the viewer's tone resolved on [`theme::SUBTITLE_INKS`], a colour or a gray. A
+/// rung the table does not have is white, never a neighbour.
 pub fn subtitle_ink(model: &HudModel) -> [f32; 4] {
     subtitle_ink_for(model.sub_tone)
 }
@@ -238,6 +388,23 @@ fn subtitle_ink_for(tone: plx_plex::plex::session::SubtitleTone) -> [f32; 4] {
         .get(tone.index() as usize)
         .copied()
         .unwrap_or(theme::SUBTITLE_INKS[0])
+}
+
+/// The tint a client-rendered BITMAP is drawn with this frame — a libass frame (a synthesized text
+/// track or an authored ASS/SSA script) or a picture subtitle. It multiplies the pixels, so it
+/// can dim but never recolour: a gray is its [`theme::SUBTITLE_INKS`] rung, a COLOUR rung
+/// ([`SubtitleTone::text_rgb8`]) is the identity (white). A colour reaches a synthesized text track
+/// through its header's primary colour instead (`text_style::primary_colour`), and an authored ASS script
+/// through the pure-white primaries of its header (`player::ass_ink`), so a cue's own inline colours and a
+/// picture's pixels are never tinted by it.
+///
+/// [`SubtitleTone::text_rgb8`]: plx_plex::plex::session::SubtitleTone::text_rgb8
+pub fn subtitle_tint(model: &HudModel) -> [f32; 4] {
+    subtitle_tint_for(model.sub_tone)
+}
+
+fn subtitle_tint_for(tone: plx_plex::plex::session::SubtitleTone) -> [f32; 4] {
+    if tone.text_rgb8().is_some() { theme::SUBTITLE_INKS[0] } else { subtitle_ink_for(tone) }
 }
 
 /// Map a decoded image-subtitle rect from the stream's `cw`×`ch` authoring canvas onto the video
@@ -294,7 +461,7 @@ fn hud_lift<I: Iterator<Item = Rect>>(rects: I, hud_up: bool, band: HudBand) -> 
 /// The rise of the limit an image caption stands under: the band's ceiling is the Low Position's, so it is
 /// Low's rise.
 fn image_rise(band: HudBand) -> f32 {
-    band.rise_for(plx_plex::plex::session::SubtitlePosition::Low)
+    band.rise_for(plx_plex::plex::session::SubtitlePosition::LOW)
 }
 
 /// Does this rect reach below the band's limit (its ceiling, less the section's rise)? Only such rects
@@ -361,7 +528,7 @@ pub fn draw_subtitle_bitmap(cache: &mut SubtitleBitmaps, hud_up: bool, band: Hud
             let lift = hud_lift(set.iter().map(|(_, r)| *r), hud_up, band);
             // the tone TINTS a bitmap: the image shader multiplies by it, so a PGS cue keeps its
             // authored colours and outline and only gives up light (white is the identity)
-            let tint = subtitle_ink(model);
+            let tint = subtitle_tint(model);
             let p = Painter::root();
             for (tex, r) in set.iter() {
                 let dy = if overhangs(*r, band) { lift } else { 0.0 };
@@ -453,7 +620,7 @@ impl SubtitleBitmaps {
 /// the frozen golden).
 #[cfg(any(test, feature = "test-support"))]
 pub fn audit_geometry() -> geometry::HudGeometry {
-    let hud = loaded::load_classic("audit", plx_platform::i18n::english(), &plx_base::fontcov::advances::ShippedMeasure);
+    let hud = loaded::load_classic("audit", plx_os::i18n::english(), &plx_base::fontcov::advances::ShippedMeasure);
     geometry::geometry(&hud.compiled, 0, ControlSlot::Discs(Controls::NONE), false, false)
 }
 
@@ -477,3 +644,5 @@ pub fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod failure_golden_tests;

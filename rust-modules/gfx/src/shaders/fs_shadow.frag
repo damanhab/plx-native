@@ -46,15 +46,20 @@ void main(){
     // (`gfx::shadow_band_tests` grades the exactness).
     if (all(lessThan(abs(pq), hsz + vec2(CUT_AA)))) {
       cover = smoothstep(-CUT_AA, CUT_AA, sdBox(pq, hsz, min(u_cut, min(hsz.x, hsz.y))));
-      if (cover <= 0.0) discard;
+      if (cover <= 0.0) { gl_FragColor = vec4(0.0); return; }
     }
   } else if (all(lessThan(abs(pq), hsz - vec2(u_radius + 1.0)))) {
-    discard;
+    gl_FragColor = vec4(0.0);
+    return;
   }
   float d = sdBox(p, hsz, min(u_radius, min(hsz.x, hsz.y)));
   float a = (1.0 - smoothstep(-u_blur, u_blur, d)) * u_col.a * cover;
   // Undithered, like `fs_src.frag`: this runs under every card on every shelf, and the shared
   // dither's per-fragment branch was measured on the hero paging scene at a cost the penumbra's
   // 1-code treads (a 60px blur carrying 0.28 of alpha steps a code every ~9 rows) never earned back.
+#ifdef PLX_RCUT
+  gl_FragColor = rcut_out(vec4(u_col.rgb, a));
+#else
   gl_FragColor = vec4(u_col.rgb, a);
+#endif
 }

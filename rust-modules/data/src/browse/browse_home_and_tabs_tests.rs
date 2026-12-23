@@ -1472,7 +1472,15 @@ fn a_home_roster_arriving_late_re_resolves_the_pin_table() {
         source.counts_done = true;
     }
     assert!(
-        !browse.state.discovery_needs_pump(&browse.adapter),
+        !browse.state.discovery_needs_pump(&browse.adapter, &BrowseRosterInput { tenure: 0,
+            keys: &browse.keys, session: &plx_plex::plex::session::peek(),
+            visible_generation: plx_plex::plex::session::visible_generation(),
+            settled: plx_plex::plex::session::peek_settled().is_some(),
+            profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
+            live_tv_channels: 0,
+            live_tv_source: None,
+        }),
         "nothing is owed before the roster lands, or this proves nothing"
     );
 
@@ -1490,7 +1498,15 @@ fn a_home_roster_arriving_late_re_resolves_the_pin_table() {
     );
 
     assert!(
-        browse.state.discovery_needs_pump(&browse.adapter),
+        browse.state.discovery_needs_pump(&browse.adapter, &BrowseRosterInput { tenure: 0,
+            keys: &browse.keys, session: &plx_plex::plex::session::peek(),
+            visible_generation: plx_plex::plex::session::visible_generation(),
+            settled: plx_plex::plex::session::peek_settled().is_some(),
+            profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
+            live_tv_channels: 0,
+            live_tv_source: None,
+        }),
         "the roster arrival is itself a reason to sync — the trigger this lane added"
     );
     browse.sync_roster();
@@ -1520,7 +1536,54 @@ fn a_home_roster_arriving_late_re_resolves_the_pin_table() {
 
     // Idempotent: a second sync against the same roster is not a change.
     assert!(
-        !browse.state.discovery_needs_pump(&browse.adapter),
+        !browse.state.discovery_needs_pump(&browse.adapter, &BrowseRosterInput { tenure: 0,
+            keys: &browse.keys, session: &plx_plex::plex::session::peek(),
+            visible_generation: plx_plex::plex::session::visible_generation(),
+            settled: plx_plex::plex::session::peek_settled().is_some(),
+            profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
+            live_tv_channels: 0,
+            live_tv_source: None,
+        }),
         "the correction settles rather than re-firing every frame"
     );
+}
+
+#[test]
+fn a_non_favorite_visit_is_restored_by_kind_without_replacing_the_saved_favorite() {
+    let _g = plx_base::testlock::serial();
+    let t = TempPins::new("visit-non-favorite");
+    t.watching("u-managed");
+    let mut browse = TestBrowse::default();
+    browse.seed_sources(vec![a_household_source("mac-mini"), a_source("nas-home", "friend", true)]);
+    browse.append_sections(0, vec![(1, "Movies".into(), SecKind::Movie)]);
+    browse.append_sections(1, vec![(1, "Film Club".into(), SecKind::Movie)]);
+    browse.state.note_library_choice(0);
+    browse.state.note_library_choice(1);
+    assert_eq!(browse.state.section_of_kind(SecKind::Movie), Some(1));
+    assert_eq!(browse.state.remembered_section(SecKind::Movie), Some(0));
+}
+
+#[test]
+fn ending_a_library_visit_forgets_only_its_transient_choice_and_rejects_old_epochs() {
+    let _g = plx_base::testlock::serial();
+    let t = TempPins::new("end-library-visit");
+    t.watching("u-managed");
+    let mut browse = TestBrowse::default();
+    browse.seed_sources(vec![a_household_source("mac-mini"), a_source("nas-home", "friend", true)]);
+    browse.append_sections(0, vec![(1, "Movies".into(), SecKind::Movie), (2, "TV Shows".into(), SecKind::Show)]);
+    browse.append_sections(1, vec![(1, "Film Club".into(), SecKind::Movie)]);
+    browse.state.note_library_choice(0);
+    browse.state.note_library_choice(2);
+    browse.state.note_library_choice(1);
+    let epoch = browse.state.table_epoch();
+    let mut end = |epoch, kind| browse.state.run_owned(&browse.adapter,
+        crate::stores::browse::BrowseCmd::EndVisit { epoch, kind }, &browse.keys,
+        &plx_plex::plex::session::Session::default(), &mut browse.jobs);
+    assert!(!end(epoch.wrapping_add(1), SecKind::Movie));
+    assert!(end(epoch, SecKind::Movie));
+    assert_eq!(browse.state.section_of_kind(SecKind::Movie), Some(0));
+    assert_eq!(browse.state.remembered_section(SecKind::Movie), Some(0));
+    assert!(browse.state.visited.iter().any(|(kind, _, _)| *kind == SecKind::Show));
+    assert!(browse.jobs.is_empty(), "ending a visit performs no IO");
 }

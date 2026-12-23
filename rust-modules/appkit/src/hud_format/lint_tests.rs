@@ -4,7 +4,7 @@
 //! [`UNIT_ONLY`](super::lint_zorder::UNIT_ONLY) lists and what the whole pipeline says about them.
 //!
 //! The goldens are here: `builtin_classic_passes_every_invariant` and `reference_passes_every_invariant`
-//! (zero findings in all eleven shipped languages, measured with the real font advances), the four other
+//! (zero findings in all fifteen shipped languages, measured with the real font advances), the four other
 //! fixtures (`other_fixtures_lint_without_an_error`), the requirement that every one of the sixteen lint
 //! codes has an invalid case or a stated reason it has none (`every_new_code_has_an_invalid_case`), and the
 //! behaviours of the whole run: sorted and deterministic output, every finding of a package reported in one
@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use plx_base::fontcov::advances::ShippedMeasure;
-use plx_platform::i18n::{language_on_this_thread_for_test, msg, LocaleContext, Preference};
+use plx_os::i18n::{language_on_this_thread_for_test, msg, LocaleContext, Preference};
 use plx_ui::fixture::FixtureMeasure;
 use plx_ui::Rect;
 
@@ -26,14 +26,14 @@ use super::parse::{self, Object, Package};
 use super::reach::Slot;
 use super::validate::each_object;
 use super::{codes, lint_band, lint_cost, lint_menus, lint_safe, lint_size, lint_text, lint_travel, lint_zorder, report};
-use super::{Context, Finding, Severity, BUILTIN_CLASSIC};
+use super::{Context, Finding, Severity, CLASSIC_HUD};
 
-const REFERENCE: &str = include_str!("fixtures/reference.plxhud.json");
-const MINIMAL: &str = include_str!("fixtures/minimal.plxhud.json");
-const HERO: &str = include_str!("fixtures/hero-center.plxhud.json");
-const TABS: &str = include_str!("fixtures/tabs.plxhud.json");
-const PALETTE: &str = include_str!("fixtures/palette.plxhud.json");
-const RISING_TABS: &str = include_str!("fixtures/rising-tabs.plxhud.json");
+const REFERENCE: &str = include_str!("fixtures/reference/hud.json");
+const MINIMAL: &str = include_str!("fixtures/minimal/hud.json");
+const HERO: &str = include_str!("fixtures/hero-center/hud.json");
+const TABS: &str = include_str!("fixtures/tabs/hud.json");
+const PALETTE: &str = include_str!("fixtures/palette/hud.json");
+const RISING_TABS: &str = include_str!("fixtures/rising-tabs/hud.json");
 
 /// The sixteen codes the lint registers (`HUD-E0601` ... `HUD-E1501`).
 const LINT_CODES: [&str; 16] = [
@@ -42,7 +42,7 @@ const LINT_CODES: [&str; 16] = [
 ];
 
 fn package(text: &str) -> Package {
-    let parsed = parse::parse(text.as_bytes());
+    let parsed = crate::hud_format::fixtures::parse(text.as_bytes());
     assert!(parsed.findings.is_empty(), "the fixture must parse clean: {:?}", parsed.findings);
     parsed.package.expect("a package")
 }
@@ -64,9 +64,9 @@ fn finding(code: &super::Code, pointer: &str, lang: Option<&str>, measured: f32)
 #[test]
 fn the_shipped_languages_in_catalog_order() {
     let tags: Vec<&str> = LintLang::shipped().iter().map(|l| l.tag).collect();
-    assert_eq!(tags, ["en", "es", "be", "fr", "it", "pt", "de", "hu", "ru", "pl", "nl"]);
+    assert_eq!(tags, ["en", "es", "be", "ca", "fr", "it", "pt", "de", "hu", "ru", "pl", "nl", "hr", "sq", "zh"]);
     let chapters: BTreeSet<String> = LintLang::shipped().into_iter().map(|l| l.labels.tab_chapters).collect();
-    assert!(chapters.len() > 5, "the labels are the languages' own, not one language eleven times: {chapters:?}");
+    assert!(chapters.len() > 5, "the labels are the languages' own, not one language fifteen times: {chapters:?}");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn the_labels_come_from_the_language_asked_for_never_from_the_current_one() {
 /// `text` linted in every shipped language, measured with the real font advances.
 fn lint_in_all_languages(text: &str) -> Vec<Finding> {
     let langs = LintLang::shipped();
-    assert_eq!(langs.len(), 11, "the goldens are the eleven shipped languages");
+    assert_eq!(langs.len(), 15, "the checks cover all fifteen shipped languages");
     lint(text, &ShippedMeasure, &langs)
 }
 
@@ -117,14 +117,14 @@ fn describe(name: &str, found: &[Finding]) -> String {
 
 #[test]
 fn builtin_classic_passes_every_invariant() {
-    let found = lint_in_all_languages(BUILTIN_CLASSIC);
+    let found = lint_in_all_languages(CLASSIC_HUD);
     assert!(found.is_empty(), "builtin:classic has {}", describe("builtin:classic", &found));
 }
 
 #[test]
 fn reference_passes_every_invariant() {
     let found = lint_in_all_languages(REFERENCE);
-    assert!(found.is_empty(), "the reference package has {}", describe("reference.plxhud.json", &found));
+    assert!(found.is_empty(), "the reference package has {}", describe("reference.plxhud", &found));
 }
 
 /// The five other example packages, and the `(code, pointer)` pairs each is pinned to lint to. Every list
@@ -155,7 +155,7 @@ fn the_goldens_are_clean_language_by_language_too() {
     // The eleven-language run collapses a finding every language shares and tags the rest, so an empty answer
     // already means every language was clean; one language at a time says which, were it not.
     for lang in LintLang::shipped() {
-        for (name, text) in [("builtin:classic", BUILTIN_CLASSIC), ("reference", REFERENCE)] {
+        for (name, text) in [("builtin:classic", CLASSIC_HUD), ("reference", REFERENCE)] {
             let found = lint(text, &ShippedMeasure, std::slice::from_ref(&lang));
             assert!(found.is_empty(), "{name} in `{}` has {}", lang.tag, describe(name, &found));
         }
@@ -172,8 +172,17 @@ fn a_parse_error_stops_the_run_and_carries_no_context() {
 
 #[test]
 fn with_no_language_only_the_language_free_stages_run() {
-    assert!(lint(BUILTIN_CLASSIC, &ShippedMeasure, &[]).is_empty());
+    assert!(lint(CLASSIC_HUD, &ShippedMeasure, &[]).is_empty());
     assert_eq!(lint("{", &ShippedMeasure, &[]).len(), 1);
+}
+
+#[test]
+fn the_text_lint_checks_the_declared_end_time_lane() {
+    let lang = [LintLang::for_tag("en").unwrap()];
+    let narrow = CLASSIC_HUD.replace(r#""end_time_width": 320"#, r#""end_time_width": 40"#);
+    let found = lint(&narrow, &ShippedMeasure, &lang);
+    assert!(found.iter().any(|f| f.code == "HUD-E0601"
+        && f.ctx.text.as_ref().is_some_and(|text| text.string.contains('\u{b7}'))), "{found:?}");
 }
 
 #[test]
@@ -293,7 +302,7 @@ fn slot_names_are_the_three_slots() {
 #[test]
 fn the_state_names_of_a_compiled_package_are_unique_per_slot() {
     let lang = LintLang::for_tag("en").expect("English");
-    for text in [BUILTIN_CLASSIC, REFERENCE, HERO, TABS] {
+    for text in [CLASSIC_HUD, REFERENCE, HERO, TABS] {
         let package = package(text);
         let compiled = compile(&package, &FixtureMeasure, CompileCtx { labels: lang.labels.clone() });
         let opts = LintOptions::default();
@@ -307,7 +316,7 @@ fn the_state_names_of_a_compiled_package_are_unique_per_slot() {
 #[test]
 fn a_findings_context_starts_with_the_language_state_and_slot() {
     let lang = LintLang::for_tag("de").expect("German");
-    let package = package(BUILTIN_CLASSIC);
+    let package = package(CLASSIC_HUD);
     let compiled = compile(&package, &FixtureMeasure, CompileCtx { labels: lang.labels.clone() });
     let opts = LintOptions::default();
     let cx = LangCtx { package: &package, compiled: &compiled, measure: &FixtureMeasure, lang: &lang, opts: &opts };
@@ -376,7 +385,7 @@ fn check_provenance(name: &str, package: &Package, state: &CompiledState, nodes:
 fn every_op_and_control_of_every_fixture_names_the_node_that_produced_it() {
     let lang = LintLang::for_tag("en").expect("English");
     for (name, text) in [
-        ("classic", BUILTIN_CLASSIC),
+        ("classic", CLASSIC_HUD),
         ("reference", REFERENCE),
         ("minimal", MINIMAL),
         ("hero-center", HERO),
@@ -390,7 +399,7 @@ fn every_op_and_control_of_every_fixture_names_the_node_that_produced_it() {
         for state in compiled.states() {
             check_provenance(name, &package, state, &nodes);
             checked += 1;
-            if let Some(alt) = &state.skip_alt {
+            for (_, alt) in &state.skip_alt {
                 check_provenance(name, &package, alt, &nodes);
                 checked += 1;
             }
@@ -402,7 +411,7 @@ fn every_op_and_control_of_every_fixture_names_the_node_that_produced_it() {
 #[test]
 fn classic_names_its_nodes() {
     let lang = LintLang::for_tag("en").expect("English");
-    let package = package(BUILTIN_CLASSIC);
+    let package = package(CLASSIC_HUD);
     let compiled = compile(&package, &FixtureMeasure, CompileCtx { labels: lang.labels.clone() });
     let root = compiled
         .lookup(0, Slot::Discs, true, true, false)
@@ -469,7 +478,7 @@ fn a_case_lists_the_further_findings_it_expects_in_also() {
     assert_case(&InvalidCase {
         edits: &[
             (r#""command": "open_more""#, r#""command": "open_mor""#),
-            (r#""license": "GPL-3.0-or-later","#, r#""license": "GPL-3.0-or-later", "licence": "x","#),
+            (r#""layout": {"#, r#""licence": "x", "layout": {"#),
         ],
         also: &[("HUD-E0102", "/licence")],
         ..SUPPORT_CASE
@@ -490,7 +499,7 @@ fn an_edit_that_is_there_twice_fails() {
 
 #[test]
 fn the_bases_are_the_classic_embed_and_the_reference_fixture() {
-    assert_eq!(Base::Classic.text(), BUILTIN_CLASSIC);
+    assert_eq!(Base::Classic.text(), CLASSIC_HUD);
     assert_eq!(Base::Reference.text(), REFERENCE);
     assert_eq!(apply(Base::Reference, &[]), REFERENCE);
 }
@@ -659,7 +668,7 @@ fn findings_are_sorted_by_pointer_and_deterministic() {
 
 /// **Splitting the lint into a fit pass and a price pass changed no byte of what it says.** The pipeline as it
 /// was (`lint::single_pipeline`, kept for this under `cfg(test)`) and the two passes joined, with one measure
-/// for both, are the same findings and the same cost lines: for the shipped fixtures in all eleven languages,
+/// for both, are the same findings and the same cost lines: for the shipped fixtures in all fifteen languages,
 /// for a package that does not parse, for no language at all, and for every invalid case.
 #[test]
 fn the_two_passes_say_what_the_one_pipeline_said() {
@@ -680,7 +689,7 @@ fn the_two_passes_say_what_the_one_pipeline_said() {
     };
     let all = LintLang::shipped();
     for (name, text) in [
-        ("classic", BUILTIN_CLASSIC),
+        ("classic", CLASSIC_HUD),
         ("reference", REFERENCE),
         ("minimal", MINIMAL),
         ("hero-center", HERO),
@@ -794,7 +803,7 @@ const CLASSIC_ROW: &str = "/layout/block/0/cells/1/segment/items";
 fn every_kind_of_reach_error_is_linted_on_to_stage_three_in_every_language() {
     // Continuing past the reach and validate findings is only sound while `compile` and the six checks are
     // total over a package that parsed (`pr5c-handoff.md`). This runs one package for each rule of `check`
-    // (R1, R3, R4, I3, I9) through all of stage 3 in the eleven languages: a panic in the compile or in a check
+    // (R1, R3, R4, I3, I9) through all of stage 3 in the fifteen languages: a panic in the compile or in a check
     // fails it, the way an index into a part the broken package lacks would. Each must still report its own
     // reach code at its pointer.
     let more_absent = format!(",\n          {CLASSIC_MORE}");
@@ -844,7 +853,7 @@ fn every_kind_of_reach_error_is_linted_on_to_stage_three_in_every_language() {
         (
             "a palette in the built-in",
             vec![
-                (r#""license": "GPL-3.0-or-later","#, r##""license": "GPL-3.0-or-later", "palette": { "gold": "#f2b535" },"##),
+                (r#""layout": {"#, r##""palette": { "gold": "#f2b535" }, "layout": {"##),
                 (r#""track": "RAIL_TRACK""#, r#""track": "gold""#),
             ],
             "HUD-E0902",
@@ -852,7 +861,9 @@ fn every_kind_of_reach_error_is_linted_on_to_stage_three_in_every_language() {
         ),
     ];
     for (name, edits, code, pointer) in &cases {
-        let found = lint(&apply(Base::Classic, edits), &ShippedMeasure, &LintLang::shipped());
+        let text = apply(Base::Classic, edits);
+        let package = super::fixtures::parse_for("classic", text.as_bytes()).package.expect("typed classic");
+        let found = super::lint::fit_hud(&package, &ShippedMeasure, &LintLang::shipped(), &LintOptions::default());
         assert!(
             found.iter().any(|f| f.code == *code && f.pointer == *pointer),
             "{name}: {code} at {pointer} expected\n{}",
@@ -875,18 +886,18 @@ fn small_disc(langs: &[&str]) -> Vec<Finding> {
 #[test]
 fn json_output_of_an_invalid_case_is_stable() {
     let found = small_disc(&["en"]);
-    assert_eq!(found.len(), 1, "{}", describe("small-disc.plxhud.json", &found));
-    let json = report::json_text("small-disc.plxhud.json", &found);
+    assert_eq!(found.len(), 1, "{}", describe("small-disc.plxhud", &found));
+    let json = report::json_text("small-disc.plxhud", &found);
     assert_eq!(json, EXPECTED_JSON, "{json}");
     // and it is what the text report names, one line
-    assert_eq!(report::text("small-disc.plxhud.json", &found).lines().count(), 1);
+    assert_eq!(report::text("small-disc.plxhud", &found).lines().count(), 1);
 }
 
 /// `report::json_text` of the one finding above: the registry's CI reads this shape. Keys are in
 /// `serde_json`'s sorted order (`context` between `code` and `hint`; inside it `lang, rects, slot, state`).
 /// The `message` and `hint` are `lint_size`'s wording, so a rewording there is a one-line edit here.
 const EXPECTED_JSON: &str = r##"{
-  "file": "small-disc.plxhud.json",
+  "file": "small-disc.plxhud",
   "findings": [
     {
       "code": "HUD-E0603",
@@ -904,6 +915,7 @@ const EXPECTED_JSON: &str = r##"{
         "slot": "discs",
         "state": "compact,movie"
       },
+      "file": null,
       "hint": "Set `size` to at least 26; the app's own control faces are 56 to 64 px (classic's discs are 64).",
       "message": "control `info` is drawn 20 x 20 px, under the 26 px floor on its smaller side (the narrowest seat the app's own screens give a focus target)",
       "nearest": [],
@@ -912,14 +924,15 @@ const EXPECTED_JSON: &str = r##"{
       "severity": "error"
     }
   ],
-  "lint": 1
+  "package_sha256": null,
+  "protocol": 1
 }
 "##;
 
 #[test]
 fn collapsed_language_context() {
     // A fault that does not depend on the language (a disc's size) is one finding without a language when
-    // the eleven languages are linted together ...
+    // the fifteen languages are linted together ...
     let all = small_disc(&LintLang::shipped().iter().map(|l| l.tag).collect::<Vec<_>>());
     assert_eq!(all.len(), 1, "{}", describe("small-disc", &all));
     assert_eq!(all[0].ctx.lang, None, "identical in every language: reported once, for all of them");

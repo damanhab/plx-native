@@ -7,8 +7,8 @@
 //!   the cue's numpad alignment. It ports the semantics of the `sub_text` the bespoke caption draw
 //!   used (kept in `tests.rs` as the oracle) and then escapes the result for libass, which reads `\N`, `\n`, `\h`, `\{` and `\}` as
 //!   escapes, so a literal backslash must never be allowed to form one by accident.
-//! - [`header`]: the synthesized `[Script Info]`/`[V4+ Styles]` for the viewer's size and position
-//!   ([`TextStyle`](super::text_style::TextStyle)), one style per numpad alignment so the position
+//! - [`header`]: the synthesized `[Script Info]`/`[V4+ Styles]` for the viewer's Subtitle style
+//!   picks ([`TextStyle`](super::text_style::TextStyle); a gray is a draw-time tint, not part of it), one style per numpad alignment so the position
 //!   of a cue is a property of its Style field.
 //! - [`script_from_srt`] / [`script_from_vtt`]: a whole sidecar file to ASS event lines, with the
 //!   newest-wins clip applied ([`clip_newest_wins`]) and times written as `H:MM:SS.cc`.
@@ -206,6 +206,9 @@ struct Parser {
     /// Italic until the end of this line: an MPL2 line that began with `/`, or MicroDVD `{y:i}`
     /// (uppercase `{Y:i}` covers the cue).
     line_italic: bool,
+    /// A `<font color>` that is not white is in force (until the next `</font>`, which resets the
+    /// colour to the style's): a white inside it is a real choice and stays an override.
+    colour_open: bool,
 }
 
 impl Parser {
@@ -216,6 +219,7 @@ impl Parser {
             in_rt: false,
             line_start: true,
             line_italic: false,
+            colour_open: false,
         };
         let chars: Vec<char> = text.chars().collect();
         let mut i = 0;
@@ -347,9 +351,20 @@ impl Parser {
                 "s" if self.dialect == TextDialect::Srt => self.style_tag(&name, closing),
                 "font" if self.dialect == TextDialect::Srt => {
                     if closing {
-                        self.push(Piece::Tag("\\c".into()));
+                        if std::mem::take(&mut self.colour_open) {
+                            self.push(Piece::Tag("\\c".into()));
+                        }
                     } else if let Some(bgr) = font_color(body) {
-                        self.push(Piece::Tag(format!("\\c&H{bgr}&")));
+                        // Explicit white is the file's default ink spelled out (many downloaded
+                        // files wrap every cue in it): as an override it would beat the viewer's
+                        // colour pick (the style's primary colour), so it is not one, unless
+                        // another colour is open around it.
+                        if bgr != WHITE_BGR {
+                            self.colour_open = true;
+                        }
+                        if self.colour_open {
+                            self.push(Piece::Tag(format!("\\c&H{bgr}&")));
+                        }
                     }
                 }
                 "rt" if self.dialect == TextDialect::WebVtt => self.in_rt = !closing,
@@ -415,6 +430,9 @@ fn entity(chars: &[char]) -> (Piece, usize) {
     }
     (Piece::Ch('&'), 1)
 }
+
+/// `<font color>` white, as the `BBGGRR` [`font_color`] returns.
+const WHITE_BGR: &str = "FFFFFF";
 
 /// The `BBGGRR` of a `<font color=…>` attribute, if it names a colour.
 fn font_color(body: &str) -> Option<String> {
@@ -553,9 +571,14 @@ fn render(pieces: &[Piece]) -> String {
 
 /// The numpad alignments the header defines a style for, in order, with the style `MarginV`.
 fn style_margins(style: &TextStyle) -> [(Align, u32); 9] {
-    let bottom = text_style::bottom_margin_v(style.position);
+    let bottom = style.bottom_margin_v();
     let top = text_style::TOP_MARGIN_V.round() as u32;
     [(2, bottom), (1, bottom), (3, bottom), (4, 0), (5, 0), (6, 0), (7, top), (8, top), (9, top)]
+}
+
+/// Black at `opacity`, as an ASS colour (`&HAABBGGRR`, alpha 0 opaque): `&H26000000` at 0.85.
+fn ass_black(opacity: f32) -> String {
+    format!("&H{:02X}000000", (255.0 * (1.0 - opacity.clamp(0.0, 1.0))).round() as u8)
 }
 
 /// `51.49` or `40`: at most two decimals, no trailing zeros.
@@ -569,8 +592,17 @@ fn number(x: f64) -> String {
 /// line so events can be appended.
 pub fn header(style: &TextStyle) -> String {
     let scale = style.scale();
-    let fs = number(text_style::font_size(scale));
+    let face = text_style::FontFace::of(style.font);
+    let fs = number(text_style::font_size_for(scale, style.font));
     let margin = text_style::side_margin(scale);
+    let edges = style.edges();
+    // a box is BorderStyle 4 in its own black (libass pads it by Shadow); else the shadow, if any, is
+    // the outline's black, and no shadow leaves the back colour clear, as every build before Edge did
+    let (border_style, back) = match edges.boxed {
+        Some(b) => (4, ass_black(b.opacity)),
+        None if edges.shadow > 0.0 => (1, ass_black(text_style::EDGE_OPACITY)),
+        None => (1, String::from("&HFF000000")),
+    };
     let mut h = String::from(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 1\n\
          ScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n[V4+ Styles]\n\
@@ -580,9 +612,15 @@ pub fn header(style: &TextStyle) -> String {
     );
     for (align, margin_v) in style_margins(style) {
         h.push_str(&format!(
-            "Style: {name},{STYLE_FONT},{fs},&H00FFFFFF,&H00FFFFFF,&H26000000,&HFF000000,\
-             0,0,0,0,100,100,0,0,1,2,0,{align},{margin},{margin},{margin_v},-1\n",
+            "Style: {name},{family},{fs},{primary},{primary},{outline_colour},{back},\
+             {bold},0,0,0,100,100,0,0,{border_style},{outline},{shadow},{align},{margin},{margin},{margin_v},-1\n",
             name = style_name(align),
+            family = face.family,
+            bold = if face.bold { -1 } else { 0 },
+            primary = text_style::primary_colour(style.tone),
+            outline_colour = ass_black(text_style::EDGE_OPACITY),
+            outline = number(edges.outline),
+            shadow = number(edges.style_shadow()),
         ));
     }
     h.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");

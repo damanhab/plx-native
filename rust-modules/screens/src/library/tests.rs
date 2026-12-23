@@ -19,6 +19,8 @@ impl ScreenArg for Arg {
 pub(super) struct HostFixture;
 #[derive(Clone, Copy)]
 pub(super) struct Views<'a> {
+    inputs: &'a crate::registry::ScreenInputs,
+    clock: Option<&'a plx_plex::plex::ClockFacts>,
     listing: plx_data::stores::browse::ListingView<'a>,
     directory: plx_data::stores::browse::DirectoryView<'a>,
     hubs: plx_data::stores::browse::HubsView<'a>,
@@ -32,7 +34,12 @@ impl Host for HostFixture {
     type Init = Arg;
     type Memory = PageMemory;
 }
+impl crate::registry::ScreenInputsLike for HostFixture {
+    fn screen_inputs<'a>(cx: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { cx.views.inputs }
+}
+
 impl LibraryLike for HostFixture {
+    fn clock_facts<'a>(cx: &Cx<'a, Self>) -> Option<&'a plx_plex::plex::ClockFacts> { cx.views.clock }
     fn listing<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::ListingView<'a> { cx.views.listing }
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a> { cx.views.directory }
     fn section_hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::HubsView<'a> { cx.views.hubs }
@@ -442,19 +449,23 @@ fn retry_stop_matches_the_shared_measured_status_action_with_and_without_reason(
 /// and the *Try again* stop is the pill the same frame draws.
 #[test]
 fn a_failed_source_names_a_wrong_clock_when_key_mode_cannot_help() {
-    use plx_net::net::keypin::{self, Blocked};
+    use plx_net::net::keypin::Blocked;
+    use plx_plex::plex::ClockFacts;
     use plx_ui::icons::Icon;
     use plx_ui::widgets::StatusOverlay;
     let _guard = plx_base::testlock::serial();
     plx_plex::plex::grant::reset_for_test();
-    let key = keypin::key_of("library-clock.invalid", 32400);
-    let _scoped = keypin::Scoped::watch_machine("library-clock-machine", &key);
     plx_plex::plex::reset_servers_for_test();
     let failed_sid = plx_plex::plex::register_pinned_with_client_id("library-clock-machine",
         &plx_plex::plex::Origin::http("192.168.1.51", 32400), "", None, "client", Default::default());
     // `tick_damaged`: a fact appearing or clearing under a static Failed read-out moves the
     // action row, so the tick must damage the frame.
-    let tick = tick_damaged;
+    let tick = |page: &mut LibraryScreen, fixture: &Fixture, reason| {
+        let sid = fixture.directory.view().source().unwrap().0;
+        let machine = if sid == failed_sid { "library-clock-machine" } else { "lan-machine" };
+        let facts = ClockFacts::scripted(7, sid, None, [(sid, machine.into(), reason)]);
+        tick_with_clock(page, fixture, &facts)
+    };
     let read = |page: &LibraryScreen, fixture: &Fixture| {
         let cx = fixture.cx(Some(page.key(RETRY)));
         let (caption, reason) = page.status_text(&cx);
@@ -468,19 +479,19 @@ fn a_failed_source_names_a_wrong_clock_when_key_mode_cannot_help() {
     for owner in ["", "friend"] {
         let fixture = Fixture::failed_source(failed_sid, owner);
         let mut page = fixture.screen();
-        tick(&mut page, &fixture);
+        tick(&mut page, &fixture, None);
         let (shown, glyph, plain_row, caption) = read(&page, &fixture);
-        let shared = plx_platform::i18n::msg::browse_library_shared_unreachable("friend");
+        let shared = plx_os::i18n::msg::browse_library_shared_unreachable("friend");
         assert_eq!(shown.as_ref().and_then(|r| r.to_str().ok()), (!owner.is_empty()).then_some(shared.as_str()),
             "no fact: today's read-out");
         assert_eq!(glyph, Some(Icon::ServerBadgeMinus));
 
-        keypin::strict_failure(&key, 60, Some(10));
+
         let (stale, ..) = read(&page, &fixture);
         assert_eq!(stale, shown, "the held fact does not change between ticks");
-        assert!(tick(&mut page, &fixture), "a fact appearing under a static read-out damages the frame");
+        assert!(tick(&mut page, &fixture, Some(Blocked::NoKey)), "a fact appearing under a static read-out damages the frame");
         let (shown, glyph, row, clock_caption) = read(&page, &fixture);
-        assert_eq!(shown.as_deref(), Some(plx_platform::i18n::msg::browse_clock_no_key_c()), "owner {owner:?}");
+        assert_eq!(shown.as_deref(), Some(plx_os::i18n::msg::browse_clock_no_key_c()), "owner {owner:?}");
         assert_eq!(glyph, Some(Icon::ClockBadgeAlert));
         assert_eq!(clock_caption, caption, "the verdict is unchanged");
         assert!(row.y >= plain_row.y);
@@ -489,14 +500,12 @@ fn a_failed_source_names_a_wrong_clock_when_key_mode_cannot_help() {
         }
         assert!(row.y >= StatusOverlay::FULL_ANCHOR_TOP);
 
-        keypin::key_changed(&key);
-        assert!(tick(&mut page, &fixture));
+        assert!(tick(&mut page, &fixture, Some(Blocked::KeyChanged)));
         assert_eq!(page.clock.blocked(), Some(Blocked::KeyChanged));
         let (shown, ..) = read(&page, &fixture);
-        assert_eq!(shown.as_deref(), Some(plx_platform::i18n::msg::browse_clock_key_changed_c()));
+        assert_eq!(shown.as_deref(), Some(plx_os::i18n::msg::browse_clock_key_changed_c()));
 
-        keypin::strict_established(&key);
-        assert!(tick(&mut page, &fixture), "…and one clearing does too");
+        assert!(tick(&mut page, &fixture, None), "…and one clearing does too");
         let (shown, glyph, ..) = read(&page, &fixture);
         assert_eq!(shown.as_ref().and_then(|r| r.to_str().ok()), (!owner.is_empty()).then_some(shared.as_str()),
             "the fact cleared: the shared-by line is back");
@@ -505,17 +514,13 @@ fn a_failed_source_names_a_wrong_clock_when_key_mode_cannot_help() {
 
     // An offered plaintext server's reason outranks the clock's, glyph included.
     use plx_plex::plex::session::PlaintextChoice;
-    plx_plex::plex::reset_servers_for_test();
     let sid = plx_plex::plex::register_pinned_with_client_id("lan-machine", &plx_plex::plex::Origin::http("192.168.1.50", 32400), "", None, "client", Default::default());
     let fixture = Fixture::failed_source(sid, "friend");
     let mut page = fixture.screen();
-    let lan_key = keypin::key_of("192.168.1.50", 32400);
-    let _lan = keypin::Scoped::watch_machine("lan-machine", &lan_key);
-    keypin::strict_failure(&lan_key, 60, Some(10));
     plx_plex::plex::grant::offered(plx_plex::plex::grant::scope(),
         plx_plex::plex::grant::PlaintextVerdict { machine_id: "lan-machine".into(), name: "nas".into(), shared_by: String::new(),
             eligibility: plx_plex::plex::probe::PlaintextEligibility::Eligible, choice: PlaintextChoice::Undecided });
-    tick(&mut page, &fixture);
+    tick(&mut page, &fixture, Some(Blocked::NoKey));
     assert!(page.clock.blocked().is_some(), "the clock fact stands");
     let (shown, glyph, ..) = read(&page, &fixture);
     assert!(shown.as_ref().and_then(|r| r.to_str().ok()).is_some_and(|r| r.contains("Select Connect")), "{shown:?}");
@@ -528,36 +533,30 @@ fn a_failed_source_names_a_wrong_clock_when_key_mode_cannot_help() {
 /// server's expired certificate leaves it alone, and a fact for the source's own machine shows.
 #[test]
 fn a_failed_source_ignores_a_clock_fact_about_another_server() {
-    use plx_net::net::keypin;
+    use plx_net::net::keypin::Blocked;
+    use plx_plex::plex::{ClockFacts, ServerId};
     use plx_ui::icons::Icon;
     let _guard = plx_base::testlock::serial();
     plx_plex::plex::grant::reset_for_test();
-    plx_plex::plex::reset_servers_for_test();
-    let here = keypin::key_of("library-here.invalid", 32400);
-    let elsewhere = keypin::key_of("library-elsewhere.invalid", 32400);
-    let _here = keypin::Scoped::watch_machine("library-here-machine", &here);
-    let _elsewhere = keypin::Scoped::watch_machine("library-elsewhere-machine", &elsewhere);
-    let sid = plx_plex::plex::register_pinned_with_client_id("library-here-machine",
-        &plx_plex::plex::Origin::http("192.168.1.52", 32400), "", None, "client", Default::default());
+    let sid = ServerId::from_raw(80);
+    let other = ServerId::from_raw(81);
     let fixture = Fixture::failed_source(sid, "");
     let mut page = fixture.screen();
-    let tick = |page: &mut LibraryScreen| tick_damaged(page, &fixture);
     let shown = |page: &LibraryScreen| {
         let cx = fixture.cx(Some(page.key(RETRY)));
         let (caption, reason) = page.status_text(&cx);
         let overlay = page.status_overlay(&cx, &caption, reason.as_deref());
         (overlay.reason.map(|r| r.to_owned()), overlay.glyph)
     };
-    tick(&mut page);
-    keypin::strict_failure(&elsewhere, 60, Some(10));
-    keypin::key_changed(&elsewhere);
-    tick(&mut page);
+    let facts = |reason| ClockFacts::scripted(9, sid, None, [
+        (sid, "library-here-machine".into(), reason),
+        (other, "library-elsewhere-machine".into(), Some(Blocked::KeyChanged)),
+    ]);
+    tick_with_clock(&mut page, &fixture, &facts(None));
     assert_eq!(page.clock.blocked(), None, "another server's fact is not this source's");
-    assert_eq!(shown(&page), (None, Some(Icon::ServerBadgeMinus)), "today's read-out");
-
-    keypin::strict_failure(&here, 60, Some(10));
-    tick(&mut page);
-    assert_eq!(shown(&page), (Some(plx_platform::i18n::msg::browse_clock_no_key_c().to_owned()), Some(Icon::ClockBadgeAlert)));
+    assert_eq!(shown(&page), (None, Some(Icon::ServerBadgeMinus)));
+    tick_with_clock(&mut page, &fixture, &facts(Some(Blocked::NoKey)));
+    assert_eq!(shown(&page), (Some(plx_os::i18n::msg::browse_clock_no_key_c().to_owned()), Some(Icon::ClockBadgeAlert)));
 }
 
 /// **A failed Library section and a failed Home stand on ONE line** (owner, 2026-09-19: the
@@ -661,7 +660,8 @@ fn owned_card_stops_clip_pointer_hits_and_hold_the_engine_item() {
     assert_eq!(resolved.activate, Some((chosen, plx_ui::screen::Activate::Press)));
     input.engine.set(OWNER, chosen, page.group_of(&chosen.elem, &cx), By::Pointer);
     input.arm(PressArm { key: chosen, from: PressFrom::Pointer, holdable: true }, MachineId::Instance(InstanceId(19)), 0);
-    let held = input.tick(plx_ui::press::LONG_MS + 1, 0.016);
+    let held: Vec<_> = input.tick(plx_ui::dispatch::press::LONG_MS + 1, 0.016).into_iter()
+        .filter(|event| !matches!(event, PressEvent::PageDamage)).collect();
     assert!(matches!(held.as_slice(), [PressEvent::Hold(_, _, key)] if *key == chosen));
     let PressEvent::Hold(id, _, _) = held[0] else { unreachable!() };
     let mut out = Vec::new();
@@ -921,6 +921,7 @@ fn a_failed_source_over_an_offered_server_asks_the_shared_question() {
 
     offer("lan-machine");
     tick(&mut page);
+    let cx = fixture.cx(Some(page.key(RETRY)));
     let (caption, reason) = page.status_text(&cx);
     assert!(reason.as_ref().and_then(|r| r.to_str().ok()).is_some_and(|r| r.contains("Select Connect")), "{reason:?}");
     assert_eq!(page.status_overlay(&cx, &caption, reason.as_deref()).action, Some(connect()));
@@ -1008,7 +1009,7 @@ fn header_controls_sit_in_the_header_row_left_to_right() {
     for elem in page.toolbar_elems() {
         let rect = page.place(elem, &cx, At::Drawn).unwrap().rect;
         assert!(rect.x >= last, "{elem}: controls read left to right without overlap");
-        let lowered = if page.libraries.is_empty() { layout::SINGLE_LIBRARY_DY } else { 0.0 };
+        let lowered = 0.0;
         assert_eq!(rect.y + rect.h * 0.5, layout::HEADER_Y + lowered + plx_ui::page_header::HEIGHT * 0.5 - page.scroll.pos);
         last = rect.x + rect.w;
     }
@@ -1067,14 +1068,14 @@ impl Fixture {
         let mut fixture = Self::new();
         let stores = plx_data::stores::Stores::default();
         stores.browse.borrow_mut().seed_two_source_table_for_test();
-        stores.capture_browse(&mut fixture.directory);
+        stores.capture_seeded_browse_for_test(&mut fixture.directory, plx_plex::plex::current_server());
         stores.browse_run_for_test(BrowseCmd::SetCur(0));
         {
             let mut browse = stores.browse.borrow_mut();
             browse.seed_items_for_test(120);
             browse.seed_shelves_for_test(0, titles, count);
         }
-        let publication = stores.capture_browse(&mut fixture.directory);
+        let publication = stores.capture_seeded_browse_for_test(&mut fixture.directory, plx_plex::plex::current_server());
         fixture.listing = publication.listing;
         fixture.hubs = publication.section_hubs;
         fixture.stores = Some(stores);
@@ -1118,9 +1119,10 @@ impl Fixture {
         }
     }
     pub(super) fn cx(&self, focus: Option<FocusKey<u32>>) -> Cx<'_, HostFixture> {
-        Cx { views: Views { listing: self.listing.view(), directory: self.directory.view(), hubs: self.hubs.view() },
+        Cx { views: Views { inputs: crate::registry::publication_fixture(), listing: self.listing.view(), directory: self.directory.view(), hubs: self.hubs.view(), clock: None },
             tick: Tick::default(), measure: &self.measure, focus: FocusRead { current: focus , ..Default::default() },
-            press: PressRead::default(), owner: OWNER }
+            press: PressRead::default(), owner: OWNER,
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default() }
     }
     pub(super) fn screen(&self) -> LibraryScreen {
         let mut page = LibraryScreen::new(ENTRY, InstanceId(19), SecKind::Movie);
@@ -1138,12 +1140,14 @@ impl Fixture {
         fixture
     }
 }
-/// One Tick through the screen: whether it damaged the frame.
-fn tick_damaged(page: &mut LibraryScreen, fixture: &Fixture) -> bool {
+
+fn tick_with_clock<'a>(page: &mut LibraryScreen, fixture: &'a Fixture, facts: &'a plx_plex::plex::ClockFacts) -> bool {
     let mut out = Vec::new();
     let mut present = plx_machine::present::Present::new();
     present.take(0);
-    page.step(&ScreenEvent::Tick(Tick::default()), &fixture.cx(None),
+    let mut cx = fixture.cx(None);
+    cx.views.clock = Some(facts);
+    page.step(&ScreenEvent::Tick(Tick::default()), &cx,
         &mut Effects::new(&mut out, MachineId::Instance(InstanceId(19)), &mut present));
     present.changed()
 }
@@ -1253,23 +1257,9 @@ fn sort_chosen_during_section_fade_commits_to_the_incoming_library() {
         }))) if *target == incoming && key == "titleSort")), "leaving flushes selection and semantic sort in one addressed store command");
 }
 
-/// Issue #100/#165: a Guest or managed profile's own household server always arrives from
-/// `/resources` with `owned: false` (`plex/account.rs:1128-1157`), so on such a profile EVERY
-/// section it sees would once have read as `borrowed`. The 0.6.x server picker's old singleton
-/// exception — carried forward wholesale into the restructure by `3c2de7ad` — read that as "still
-/// ambiguous" and left the legacy `Library · <name> ⌄` chip up, opening the old Sources popover.
-/// That is exactly the symptom the owner saw on a real TV's TV Shows page under `--guest`, and
-/// exactly the gap the maintainer named on #100: "the picker only handles multiple servers, not
-/// multiple libraries per section."
-///
-/// The fix is stronger than "ownership no longer decides this": `SectionView` carries no
-/// ownership bit at all any more, so there is nothing left FOR ownership to decide — a lone
-/// favourite clears the selector unconditionally, on every profile, because the published view
-/// has no field left to ask the old exception's question. Before the `borrowed` field's deletion
-/// this test proved the weaker claim by looping over `[true, false]`; with the field gone the loop
-/// has nothing to vary, so this now asserts the one remaining case directly.
+/// A singleton keeps its direct shortcut and the Library options control.
 #[test]
-fn a_single_favourite_library_draws_no_selector() {
+fn a_single_favourite_library_keeps_its_shortcut_and_options() {
     let _guard = plx_base::testlock::serial();
     let mut fixture = Fixture::new();
     fixture.directory = plx_data::browse::view::DirectorySnapshot::fixture(1, 0, vec![
@@ -1277,17 +1267,17 @@ fn a_single_favourite_library_draws_no_selector() {
             kind: SecKind::Movie, row: plx_data::browse::SrcRow { section: 0, title: "Cinema".into(),
                 pinned: true, current: true, ..Default::default() } }]);
     let page = fixture.screen();
-    assert!(page.libraries.is_empty(), "a lone favourite must clear the selector");
+    assert_eq!(page.libraries.len(), 2, "a library shortcut and options");
     assert!(page.layout.libraries, "the header row is always reserved, names or not");
     let cx = fixture.cx(None);
     let mut groups = Vec::new();
     page.groups(&cx, &mut groups);
-    assert_eq!(page.header_elems(), page.toolbar_elems(), "the header row holds only the controls");
+    assert_eq!(page.header_elems().len(), page.toolbar_elems().len() + 2);
     let mut draw = DrawFrame::new(&cx, plx_ui::Painter::root());
     page.record_stops(&mut draw);
     let stops = draw.into_stops();
-    assert!(!stops.iter().any(|stop| region_of_elem(stop.key.elem) == Some(KeyRegion::Library)),
-        "no pointer stop is registered for the selector row");
+    assert!(stops.iter().any(|stop| region_of_elem(stop.key.elem) == Some(KeyRegion::Library)),
+        "the direct library shortcut registers its pointer stop");
 }
 
 #[test]
@@ -1309,7 +1299,7 @@ fn favorite_library_row_uses_shared_strip_geometry_and_incoming_type() {
     page.pending.request_section(SectionTarget { epoch: 1, index: 3,
         identity: LibrarySectionIdentity { sid, key: 4 }, kind: SecKind::Show });
     page.sync(&cx);
-    assert_eq!(page.libraries.iter().map(|(_, section)| *section).collect::<Vec<_>>(), vec![2, 3],
+    assert_eq!(page.libraries.iter().filter(|(elem, _)| *elem != MORE).map(|(_, section)| *section).collect::<Vec<_>>(), vec![2, 3],
         "the favorite row must not keep movie libraries beneath the incoming Shows type");
 }
 
@@ -1361,7 +1351,7 @@ fn the_page_glyph_and_the_librarys_live_tab_strip_never_overlap() {
     let mut solo = Fixture::new();
     solo.listing = solo.listing.clone().with_fetch(SecFetch::Failed, -1);
     let page = solo.screen();
-    assert!(page.libraries.is_empty(), "fixture must NOT have a live strip, or this half proves nothing");
+    assert_eq!(page.libraries.len(), 2, "a singleton keeps its shortcut and Library options");
     let cx = solo.cx(Some(page.key(RETRY)));
     let (caption, reason) = page.status_text(&cx);
     let overlay = page.status_overlay(&cx, &caption, reason.as_deref());
@@ -1373,7 +1363,7 @@ fn the_page_glyph_and_the_librarys_live_tab_strip_never_overlap() {
 
 mod type_tests { include!("type_tests.rs"); }
 
-mod collections_listing_tests { include!("collections_listing_tests.rs"); }
+pub(crate) mod collections_listing_tests { include!("collections_listing_tests.rs"); }
 
 mod art_admission_tests { include!("art_admission_tests.rs"); }
 mod lookahead_tests { include!("lookahead_tests.rs"); }
@@ -1774,4 +1764,30 @@ fn a_day_turn_changes_the_rails_labels_and_where_its_step_falls() {
     let page = fixture.screen();
     assert_eq!(labels_of(&page), ["Today", "2026", "2025"]);
     assert_eq!(rail_centres(&page, &fixture), [264.0, 304.0, 344.0], "Today and the year after it are a pitch apart, no step");
+}
+
+/// **A grid that was covered notices that Settings changed what it draws under the posters.** A
+/// page returning from under a cover raises no damage of its own (typed page damage retakes a frozen
+/// host's snapshot, the cost a glass menu's BACK paid), so the Under posters policy and the sort value
+/// line, which `step` reads at its head, are what the page answers with damage, once.
+#[test]
+fn the_grid_damages_the_page_when_the_under_posters_setting_moved_under_a_cover() {
+    use crate::registry::captions::{PolicyPin, FIXTURE_TITLE_ON};
+    use plx_plex::plex::session::UnderPosters;
+    let _guard = plx_base::testlock::serial();
+    let fixture = Fixture::new();
+    let mut page = fixture.screen();
+    let mut uncover_under = |setting: UnderPosters| {
+        let _pin = PolicyPin::set(setting);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        page.step(&ScreenEvent::Uncover, &fixture.cx(None),
+            &mut Effects::new(&mut out, MachineId::Instance(InstanceId(19)), &mut present));
+        present.page_damaged()
+    };
+    assert!(!uncover_under(UnderPosters::DEFAULT), "control: an unchanged setting damages nothing");
+    assert!(uncover_under(FIXTURE_TITLE_ON), "the Title switch moved the caption policy");
+    assert!(!uncover_under(FIXTURE_TITLE_ON), "...once");
+    assert!(uncover_under(UnderPosters { sort_value: !FIXTURE_TITLE_ON.sort_value, ..FIXTURE_TITLE_ON }),
+        "the sort value line is not part of the policy, and is drawn under every card");
 }
