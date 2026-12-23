@@ -3053,7 +3053,7 @@ fn placeholder_slot(sid: ServerId) -> Arc<PmsMovie> {
 pub(crate) fn movie_bytes(m: &PmsMovie) -> usize {
     let opt = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
     let PmsMovie {
-        sid: _, sec: _, title, edition, year: _, rating, dur_ns: _, part, thumb, still, art, logo,
+        sid: _, sec: _, title, edition, year: _, rating, dur_ns: _, part, thumb, online_thumb, still, art, logo,
         summary, rk, vcodec, acodec, blur: _, has_blur: _, kind: _, resume_ms: _, show_rk, guid: _,
         show_guid: _, season_index: _, show_title, ep_index: _, unwatched: _, watched: _, aired,
         child_count: _, subtype, smart: _, genre, secondary_genre, video_resolution, hdr: _,
@@ -3077,7 +3077,7 @@ pub(crate) fn movie_bytes(m: &PmsMovie) -> usize {
     });
     std::mem::size_of::<PmsMovie>()
         + [
-            title, edition, rating, part, thumb, still, art, summary,
+            title, edition, rating, part, thumb, online_thumb, still, art, summary,
             rk, vcodec, acodec, show_rk, show_title, aired,
         ]
         .iter()
