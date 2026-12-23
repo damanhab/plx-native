@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Kalendar",
+  "calendar.page.copy": "Datumi emitiranja: TVmaze.com",
+  "calendar.scope.mine": "Moje serije",
+  "calendar.scope.all": "Sve serije",
+  "calendar.day.today": "Danas",
+  "calendar.day.tomorrow": "Sutra",
+  "calendar.day.header": "{weekday}, {date}",
+  "calendar.weekday.mon": "ponedjeljak",
+  "calendar.weekday.tue": "utorak",
+  "calendar.weekday.wed": "srijeda",
+  "calendar.weekday.thu": "četvrtak",
+  "calendar.weekday.fri": "petak",
+  "calendar.weekday.sat": "subota",
+  "calendar.weekday.sun": "nedjelja",
+  "calendar.row.batch": "S{season}, E{first}–{last}",
+  "calendar.row.on_plex": "Na Plexu",
+  "calendar.state.loading": "Dohvaćanje rasporeda…",
+  "calendar.state.failed": "Raspored se nije mogao učitati",
+  "calendar.empty.mine": "Nema novih epizoda u sljedećih 30 dana",
+  "calendar.empty.all": "Nema novih epizoda u sljedećih 30 dana",
+  "calendar.show.next": "Sljedeća epizoda: {day}"
+}

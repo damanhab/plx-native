@@ -2180,7 +2180,8 @@ pub(crate) fn delete_all_local_data(meta: &mut plx_data::stores::metadata::Metad
                     d.join(super::adapters::update::STATE_FILE_NAME),
                     d.join(super::adapters::update::STATE_TEMP_FILE_NAME),
                 ]
-            })),
+            }))
+            .chain(super::adapters::calendar::files()),
         plx_base::paths::runtime_dir(),
     ));
     meta.run(plx_data::stores::metadata::MetadataCmd::Clear);

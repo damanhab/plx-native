@@ -1244,6 +1244,11 @@ impl WatchlistView<'_> {
         self.store.state.rows.get(*self.store.state.index.get(i)?)
     }
 
+    /// Every TV show on the list, whatever the page's own filter and sort are.
+    pub fn shows(&self) -> impl Iterator<Item = &WatchRow> {
+        self.store.state.rows.iter().filter(|r| r.kind == Kind::Show && self.store.state.members.contains(&r.hex))
+    }
+
     pub fn state(&self, i: usize) -> Option<TileState> {
         self.store.state.states.get(*self.store.state.index.get(i)?).copied()
     }

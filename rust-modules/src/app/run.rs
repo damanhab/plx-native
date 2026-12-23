@@ -903,7 +903,10 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
         let has_offer = bridge.update_view().offer.is_some();
         (changed, opened, has_offer)
     };
-    if update_changed {
+    let calendar_open = app.pages.top_arg() == Some(&AppArg::Extension(plx_screens::calendar::KIND));
+    let calendar_changed = app.runtime.bridge(&mut app.bridge)
+        .calendar_pump(clock::now(), calendar_open, main_ui, playing);
+    if update_changed || calendar_changed {
         app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
     }
     if let Some(outcome) = opened {
@@ -3595,6 +3598,7 @@ pub(super) fn request_local_erasure_with_ext(
     bridge.recording_retired_for_erasure(failed);
     bridge.watch_party_leave(clock::now());
     bridge.update_erased();
+    bridge.calendar_erased();
     let _ = bridge.publish_update();
     delete_all_local_data_and_sign_out(pages);
     true

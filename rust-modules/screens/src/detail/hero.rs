@@ -1101,12 +1101,22 @@ fn facts_flow(
 
 /// Draw the facts line at `y`; the width it draws from the margin.
 pub fn draw_facts(
-    p: Painter, d: &Detail, picks: &[PreplayPick], playable: bool, y: f32, measure: &dyn plx_machine::machine::Measure,
+    p: Painter, d: &Detail, picks: &[PreplayPick], playable: bool, y: f32, calendar: &plx_data::calendar::CalendarView,
+    measure: &dyn plx_machine::machine::Measure,
 ) -> f32 {
     let (date, extent) = hero_facts(d);
-    let extent = extent.as_deref().unwrap_or("");
+    let mut extent = extent.unwrap_or_default();
     let credit = plx_ui::fmt::shared_by(&d.source()).unwrap_or_default();
     let column = Rect::new(plx_ui::consts::MARGIN_X, y, FACTS_R - plx_ui::consts::MARGIN_X, theme::hero::FACTS_H);
+    // A show says when its next episode airs, where the line has room for everything else too.
+    if let Some(next) = calendar.next_episode(d.sid, &d.rk) {
+        let next = plx_os::i18n::msg::calendar_show_next(&plx_appkit::calendar_day::day_label(next.day, calendar.today));
+        let with_next = if extent.is_empty() { next } else { format!("{extent} \u{b7} {next}") };
+        let whole = facts_flow(&[date.as_str(), with_next.as_str()], &credit,
+            |text, _, size, _| measure.width_str(text, size, false), |_, _| 0.0);
+        if whole <= column.w { extent = with_next; }
+    }
+    let extent = extent.as_str();
     let mode = play_mode(d, picks, playable);
     if play_mode_w(mode, false, measure) == 0.0 {
         let resumes = hero_resume_ns(d) > 0;

@@ -473,6 +473,8 @@ pub enum HomeTab {
     Shows,
     /// The Watchlist mark, before Search (docs/watchlist-plan.md §2.4 W45).
     Watchlist,
+    /// The calendar of upcoming episodes (`screens::calendar`), after the Watchlist mark.
+    Calendar,
     Search,
     /// The server's Live TV channels (`screens::livetv`), after the library type pills.
     LiveTv,
@@ -1431,6 +1433,8 @@ pub enum ContentReq {
     Push(ContentArg),
     Present(ContentArg),
     Back,
+    /// The calendar page's My shows / All shows choice.
+    CalendarScope(plx_data::calendar::Scope),
     Play { play: PlayIntent, resume_ns: i64 },
     /// **The viewer selected a version** of the item `(sid, rk)` on the Select Version list: the app
     /// remembers it for the profile (`route::choose_version`), which is what Resume, Play and the
@@ -3134,6 +3138,7 @@ where
                 Family::FirstRunConsent,
                 SettingsPage::ConsentStage(*stage),
             )),
+            AppArg::Extension(crate::calendar::KIND) => Box::new(crate::calendar::CalendarScreen::new(entry, cx)),
             AppArg::Extension(_) => Box::new(InertExtensionScreen),
         }
     }

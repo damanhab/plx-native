@@ -1,0 +1,98 @@
+{
+  "calendar.page.title": {
+    "value": "Calendar",
+    "description": "Title of the page listing the coming episodes of the user's TV shows, day by day."
+  },
+  "calendar.page.copy": {
+    "value": "Air dates from TVmaze.com",
+    "description": "Credit line beside the list on the calendar page. TVmaze.com is a website name; do not translate it."
+  },
+  "calendar.scope.mine": {
+    "value": "My shows",
+    "description": "Tab on the calendar page: only the shows the user is watching or has on the Watchlist."
+  },
+  "calendar.scope.all": {
+    "value": "All shows",
+    "description": "Tab on the calendar page: every TV show in the user's libraries."
+  },
+  "calendar.day.today": {
+    "value": "Today",
+    "description": "Heading over the episodes that air today."
+  },
+  "calendar.day.tomorrow": {
+    "value": "Tomorrow",
+    "description": "Heading over the episodes that air tomorrow."
+  },
+  "calendar.day.header": {
+    "value": "{weekday} {date}",
+    "description": "Heading over the episodes of one later day. {weekday} is a full weekday name; {date} is a day and month such as 26 December.",
+    "args": {
+      "date": "str",
+      "weekday": "str"
+    }
+  },
+  "calendar.weekday.mon": {
+    "value": "Monday",
+    "description": "Monday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.weekday.tue": {
+    "value": "Tuesday",
+    "description": "Tuesday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.weekday.wed": {
+    "value": "Wednesday",
+    "description": "Wednesday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.weekday.thu": {
+    "value": "Thursday",
+    "description": "Thursday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.weekday.fri": {
+    "value": "Friday",
+    "description": "Friday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.weekday.sat": {
+    "value": "Saturday",
+    "description": "Saturday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.weekday.sun": {
+    "value": "Sunday",
+    "description": "Sunday, the full weekday name, used in calendar.day.header."
+  },
+  "calendar.row.batch": {
+    "value": "S{season}, E{first}–{last}",
+    "description": "Several episodes of one season released on the same day, such as S3, E1-8. {season}, {first} and {last} are numbers.",
+    "args": {
+      "first": "str",
+      "last": "str",
+      "season": "str"
+    }
+  },
+  "calendar.row.on_plex": {
+    "value": "On Plex",
+    "description": "Mark at the end of a calendar row whose episode is already in one of the user's libraries. Plex is a product name."
+  },
+  "calendar.state.loading": {
+    "value": "Getting the schedule…",
+    "description": "Shown in place of the list while the schedule is being downloaded."
+  },
+  "calendar.state.failed": {
+    "value": "The schedule could not be loaded",
+    "description": "Shown in place of the list when the schedule could not be downloaded. The app tries again by itself."
+  },
+  "calendar.empty.mine": {
+    "value": "No new episodes in the next 30 days",
+    "description": "Shown in place of the list when no watched or Watchlist show has an episode in the next 30 days."
+  },
+  "calendar.empty.all": {
+    "value": "No new episodes in the next 30 days",
+    "description": "Shown in place of the list when no show in the libraries has an episode in the next 30 days."
+  },
+  "calendar.show.next": {
+    "value": "Next episode: {day}",
+    "description": "Line on a TV show's page. {day} is Today, Tomorrow or a weekday with a date.",
+    "args": {
+      "day": "str"
+    }
+  }
+}

@@ -413,7 +413,7 @@ const AT_LEAST: &str = ">";
 
 /// Days from 1970-01-01 to `date` in the proleptic Gregorian calendar (Howard Hinnant's
 /// `days_from_civil`): negative before 1970. Pure arithmetic, no zone and no `time_t`.
-fn days_from_civil(date: Day) -> i64 {
+pub(crate) fn days_from_civil(date: Day) -> i64 {
     let [year, month, day] = date.map(i64::from);
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);

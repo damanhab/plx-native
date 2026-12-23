@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Календарь",
+  "calendar.page.copy": "Даты выхода: TVmaze.com",
+  "calendar.scope.mine": "Мои сериалы",
+  "calendar.scope.all": "Все сериалы",
+  "calendar.day.today": "Сегодня",
+  "calendar.day.tomorrow": "Завтра",
+  "calendar.day.header": "{weekday}, {date}",
+  "calendar.weekday.mon": "понедельник",
+  "calendar.weekday.tue": "вторник",
+  "calendar.weekday.wed": "среда",
+  "calendar.weekday.thu": "четверг",
+  "calendar.weekday.fri": "пятница",
+  "calendar.weekday.sat": "суббота",
+  "calendar.weekday.sun": "воскресенье",
+  "calendar.row.batch": "S{season}, E{first}–{last}",
+  "calendar.row.on_plex": "Есть в Plex",
+  "calendar.state.loading": "Загружаем расписание…",
+  "calendar.state.failed": "Не удалось загрузить расписание",
+  "calendar.empty.mine": "Нет новых серий в ближайшие 30 дней",
+  "calendar.empty.all": "Нет новых серий в ближайшие 30 дней",
+  "calendar.show.next": "Следующая серия: {day}"
+}

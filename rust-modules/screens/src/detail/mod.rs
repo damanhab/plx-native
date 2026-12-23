@@ -3287,7 +3287,8 @@ impl DetailScreen {
         }
         if let Some(d) = d {
             let picks = H::metadata(cx).picks_of(d.sid, d.play_rk());
-            hero::draw_facts(chrome, d, &picks, H::screen_inputs(cx).can_play(), chain.facts_y, cx.measure);
+            hero::draw_facts(chrome, d, &picks, H::screen_inputs(cx).can_play(), chain.facts_y,
+                &H::screen_inputs(cx).calendar, cx.measure);
             hero::draw_people(chrome, d, chain.btn_y, measure);
         }
         // Full-trailer mode takes the action row with the rest of the page: the viewer asked for

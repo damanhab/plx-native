@@ -73,6 +73,7 @@ pub(crate) struct RuntimeOwners {
     pub(super) watch_party: WatchPartyOwner,
     pub(super) companion: adapters::companion::CompanionOwner,
     pub(super) update: UpdateOwner,
+    pub(super) calendar: adapters::calendar::CalendarDriver,
 }
 
 impl RuntimeOwners {
@@ -85,6 +86,7 @@ impl RuntimeOwners {
         runner: adapters::stores::StoreRunner,
         companion: adapters::companion::CompanionOwner,
         update: adapters::update::UpdateDriver,
+        calendar: adapters::calendar::CalendarDriver,
     ) -> Self {
         Self {
             session: SessionOwner::new(session, session_adapter),
@@ -95,6 +97,7 @@ impl RuntimeOwners {
             watch_party: WatchPartyOwner { driver: super::watch_party::WatchParty::live() },
             companion,
             update: UpdateOwner { driver: update },
+            calendar,
         }
     }
 
@@ -148,6 +151,7 @@ impl RuntimeOwners {
             watch_party: &mut self.watch_party.driver,
             companion: &mut self.companion,
             update: &mut self.update.driver,
+            calendar: &mut self.calendar,
             retained,
         }
     }

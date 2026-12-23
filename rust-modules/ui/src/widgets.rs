@@ -7299,6 +7299,8 @@ pub const TAB_KEY_WATCHLIST: u32 = crate::dispatch::STRIP_BASE + 5;
 /// after the library type pills (`app::chrome::strip_keys`).
 pub const TAB_KEY_LIVETV: u32 = crate::dispatch::STRIP_BASE + 6;
 pub const TAB_KEY_ROOM: u32 = crate::dispatch::STRIP_BASE + 7;
+/// The calendar mark, `+8`, drawn between the Watchlist's and Search's (`app::chrome::strip_keys`).
+pub const TAB_KEY_CALENDAR: u32 = crate::dispatch::STRIP_BASE + 8;
 /// The top chrome band's y — the chip and the pills sit on it (Home and Library alike).
 ///
 /// **Derived from the overscan safe area, not chosen.** It was a bare `44.0` until 2026-08-23, which

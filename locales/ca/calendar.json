@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Calendari",
+  "calendar.page.copy": "Dates d’emissió de TVmaze.com",
+  "calendar.scope.mine": "Les meves sèries",
+  "calendar.scope.all": "Totes les sèries",
+  "calendar.day.today": "Avui",
+  "calendar.day.tomorrow": "Demà",
+  "calendar.day.header": "{weekday} {date}",
+  "calendar.weekday.mon": "dilluns",
+  "calendar.weekday.tue": "dimarts",
+  "calendar.weekday.wed": "dimecres",
+  "calendar.weekday.thu": "dijous",
+  "calendar.weekday.fri": "divendres",
+  "calendar.weekday.sat": "dissabte",
+  "calendar.weekday.sun": "diumenge",
+  "calendar.row.batch": "T{season}, E{first}–{last}",
+  "calendar.row.on_plex": "A Plex",
+  "calendar.state.loading": "S’està obtenint la programació…",
+  "calendar.state.failed": "No s’ha pogut carregar la programació",
+  "calendar.empty.mine": "Cap episodi nou en els pròxims 30 dies",
+  "calendar.empty.all": "Cap episodi nou en els pròxims 30 dies",
+  "calendar.show.next": "Pròxim episodi: {day}"
+}

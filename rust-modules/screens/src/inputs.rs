@@ -70,6 +70,8 @@ pub struct ScreenInputs {
     pub watch_party: Arc<plx_appkit::watch_party::PartyView>,
     /// Current update-check view (toggle state + optional offer/dot) pushed by `UpdateDriver`.
     pub update: plx_data::update_check::UpdateView,
+    /// The upcoming episodes, published by the app's `CalendarDriver`.
+    pub calendar: Arc<plx_data::calendar::CalendarView>,
     /// Whether the platform/install offers automatic update checks (false on store builds and inert hosts).
     pub update_check_offered: bool,
 }
@@ -82,7 +84,7 @@ impl Default for ScreenInputs {
             install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default(),
             allow_preview: true, extension_menu_row: None,
             system_face: None, watch_party: Default::default(),
-            update: Default::default(), update_check_offered: false }
+            update: Default::default(), calendar: Default::default(), update_check_offered: false }
     }
 }
 /// **Did a setting a page draws from move since the page last held it?** Settings changes a
@@ -130,6 +132,7 @@ impl ScreenInputs {
             && self.grant_generation == other.grant_generation
             && self.update == other.update
             && self.update_check_offered == other.update_check_offered
+            && self.calendar == other.calendar
             && self.profile.generation == other.profile.generation
             && self.profile.stamp == other.profile.stamp
             && match (&self.profile.user, &other.profile.user) {
@@ -176,7 +179,7 @@ pub(crate) fn capture_fixture() -> ScreenInputs {
         system_face: None,
         watch_party: Default::default(),
         update: Default::default(),
-        update_check_offered: !plx_base::paths::is_store_install(),
+        calendar: Default::default(), update_check_offered: !plx_base::paths::is_store_install(),
         preferences: crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.get()).map(|setting|
             session::ProfilePrefs { under_posters: Some(setting), ..Default::default() }) }
 }

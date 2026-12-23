@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Каляндар",
+  "calendar.page.copy": "Даты выхаду: TVmaze.com",
+  "calendar.scope.mine": "Мае серыялы",
+  "calendar.scope.all": "Усе серыялы",
+  "calendar.day.today": "Сёння",
+  "calendar.day.tomorrow": "Заўтра",
+  "calendar.day.header": "{weekday}, {date}",
+  "calendar.weekday.mon": "панядзелак",
+  "calendar.weekday.tue": "аўторак",
+  "calendar.weekday.wed": "серада",
+  "calendar.weekday.thu": "чацвер",
+  "calendar.weekday.fri": "пятніца",
+  "calendar.weekday.sat": "субота",
+  "calendar.weekday.sun": "нядзеля",
+  "calendar.row.batch": "С{season}, Э{first}–{last}",
+  "calendar.row.on_plex": "Ёсць у Plex",
+  "calendar.state.loading": "Загружаем расклад…",
+  "calendar.state.failed": "Не атрымалася загрузіць расклад",
+  "calendar.empty.mine": "Няма новых серый у бліжэйшыя 30 дзён",
+  "calendar.empty.all": "Няма новых серый у бліжэйшыя 30 дзён",
+  "calendar.show.next": "Наступная серыя: {day}"
+}

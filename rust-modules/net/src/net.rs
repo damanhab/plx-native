@@ -3435,6 +3435,12 @@ pub fn https_get_public_bounded(url: &str, max_body: usize) -> Result<Resp, Requ
     request_result_evidence(url, &[], "GET", None, API, true, Some(max_body), None, false)
 }
 
+/// [`https_get_public_bounded`] for a reply of several megabytes: no total limit, the transfer is
+/// given up only when it stalls ([`BULK`]).
+pub fn https_get_public_bulk(url: &str, max_body: usize) -> Result<Resp, RequestFailure> {
+    request_result_evidence(url, &[], "GET", None, BULK, true, Some(max_body), None, false)
+}
+
 pub const STRICT: Timeouts = Timeouts { connect_s: 5, total_s: 5, total_ms: 0, low_speed_bps: 0, low_speed_s: 0 };
 pub const STRICT_BODY_BYTES: usize = 65_536;
 

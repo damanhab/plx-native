@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Kalendari",
+  "calendar.page.copy": "Datat e transmetimit nga TVmaze.com",
+  "calendar.scope.mine": "Serialet e mia",
+  "calendar.scope.all": "Të gjitha serialet",
+  "calendar.day.today": "Sot",
+  "calendar.day.tomorrow": "Nesër",
+  "calendar.day.header": "{weekday}, {date}",
+  "calendar.weekday.mon": "e hënë",
+  "calendar.weekday.tue": "e martë",
+  "calendar.weekday.wed": "e mërkurë",
+  "calendar.weekday.thu": "e enjte",
+  "calendar.weekday.fri": "e premte",
+  "calendar.weekday.sat": "e shtunë",
+  "calendar.weekday.sun": "e diel",
+  "calendar.row.batch": "S{season}, E{first}–{last}",
+  "calendar.row.on_plex": "Në Plex",
+  "calendar.state.loading": "Po merret programi…",
+  "calendar.state.failed": "Programi nuk u ngarkua dot",
+  "calendar.empty.mine": "Asnjë episod i ri në 30 ditët e ardhshme",
+  "calendar.empty.all": "Asnjë episod i ri në 30 ditët e ardhshme",
+  "calendar.show.next": "Episodi tjetër: {day}"
+}

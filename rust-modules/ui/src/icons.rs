@@ -239,6 +239,8 @@ pub enum Icon {
     Bookmark,
     /// The same silhouette filled, so the outline-to-filled state flip never moves an edge.
     BookmarkFill,
+    /// A month sheet with its two rings — the calendar of upcoming episodes, at the family's inline weight.
+    Calendar,
     /// A plain clock face — the Watchlist's coming-soon mark (the read-out's clock base, inline weight).
     Clock,
     /// A server with a slash through it — the Watchlist's server-offline mark (the read-out's server
@@ -281,6 +283,7 @@ pub const fn ink_x(id: Icon) -> (f32, f32) {
         Icon::ChevronDown | Icon::ChevronUp => (4.5 / 24.0, 19.5 / 24.0),
         // The bookmark pair share one silhouette, so one entry (the fill is the outline's own shape).
         Icon::Bookmark | Icon::BookmarkFill => (4.4 / 24.0, 19.6 / 24.0),
+        Icon::Calendar => (2.9 / 24.0, 21.1 / 24.0),
         Icon::Clock | Icon::ServerSlash | Icon::CircleSlash => (1.9 / 24.0, 22.1 / 24.0),
         // The sort bars: path x 4..20 plus the 2.2-unit stroke's 1.1 each side.
         Icon::Sort => (2.9 / 24.0, 21.1 / 24.0),
@@ -301,6 +304,7 @@ pub const fn band(id: Icon) -> f32 {
         Icon::Play => 16.0 / 24.0,
         // Measured ink heights of the Watchlist marks (y 1.9..21.4, 1.9..22.1, 1.5..22.5).
         Icon::Bookmark | Icon::BookmarkFill => 19.5 / 24.0,
+        Icon::Calendar => 19.2 / 24.0,
         Icon::Clock | Icon::CircleSlash => 20.2 / 24.0,
         Icon::ServerSlash => 21.0 / 24.0,
         Icon::Trash => 19.5 / 24.0,
@@ -375,6 +379,7 @@ fn src(id: Icon) -> &'static str {
         Icon::WifiSlash => include_str!("../../../assets/icons/wifi-slash.svg"),
         Icon::Bookmark => include_str!("../../../assets/icons/bookmark.svg"),
         Icon::BookmarkFill => include_str!("../../../assets/icons/bookmark-fill.svg"),
+        Icon::Calendar => include_str!("../../../assets/icons/calendar.svg"),
         Icon::Clock => include_str!("../../../assets/icons/clock.svg"),
         Icon::ServerSlash => include_str!("../../../assets/icons/server-slash.svg"),
         Icon::CircleSlash => include_str!("../../../assets/icons/circle-slash.svg"),
@@ -814,12 +819,12 @@ mod ink_tests {
         nums.chunks(2).map(|p| (p[0], p[1])).collect()
     }
 
-    /// The five Watchlist marks rasterize at the two sizes the Watchlist draws them at (the 28px
+    /// The calendar mark and the five Watchlist marks rasterize at the two sizes the Watchlist draws them at (the 28px
     /// control-size mark and the 112px read-out) through the production clamp: full opacity reached,
     /// no ink on the border. Same two checks the read-out family is graded by.
     #[test]
     fn the_watchlist_marks_rasterize_clean_at_28_and_112() {
-        for id in [Icon::Bookmark, Icon::BookmarkFill, Icon::Clock, Icon::ServerSlash, Icon::CircleSlash] {
+        for id in [Icon::Calendar, Icon::Bookmark, Icon::BookmarkFill, Icon::Clock, Icon::ServerSlash, Icon::CircleSlash] {
             for px in [28, 112] {
                 let px = icon_raster_px(px);
                 let rgba = plx_gfx::svg::rasterize(src(id), px, px)

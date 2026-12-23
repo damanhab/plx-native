@@ -673,6 +673,7 @@ pub(crate) struct Bridge<'a> {
     pub(super) watch_party: &'a mut super::watch_party::WatchParty,
     pub(super) companion: &'a mut super::adapters::companion::CompanionOwner,
     pub(super) update: &'a mut super::adapters::update::UpdateDriver,
+    pub(super) calendar: &'a mut super::adapters::calendar::CalendarDriver,
     pub(super) retained: &'a mut BridgeRetained,
 }
 
@@ -991,7 +992,7 @@ impl BridgeRetained {
                 directory:Default::default(), section_hubs:plx_data::stores::browse::HubsSnapshot::empty(),
                 search:Default::default(),
             }, stores, false, super::adapters::companion::CompanionOwner::disabled(),
-            super::adapters::update::UpdateDriver::disabled());
+            super::adapters::update::UpdateDriver::disabled(), super::adapters::calendar::CalendarDriver::disabled());
         retained.screen_inputs.runtime_policy = initial.runtime_policy.map(super::bootstrap::RuntimePolicy::inputs).unwrap_or_default();
         retained.screen_inputs.preferences = initial.ui_preferences.clone();
         // Frozen historical boots derive only their captured install language, never ambient state.
@@ -1016,7 +1017,7 @@ impl BridgeRetained {
             consent, super::adapters::consent::ConsentAdapter::live(),
             super::adapters::stores::StoreRunner::live(),
             super::adapters::companion::CompanionOwner::live(plx_base::paths::flavour()),
-            super::adapters::update::UpdateDriver::live())
+            super::adapters::update::UpdateDriver::live(), super::adapters::calendar::CalendarDriver::live())
     }
 
     /// The same bridge over a measure that needs no fonts — the ONLY constructor a host test may
@@ -1039,7 +1040,7 @@ impl BridgeRetained {
             super::adapters::consent::ConsentAdapter::fixture(),
             super::adapters::stores::StoreRunner::held(),
             super::adapters::companion::CompanionOwner::disabled(),
-            super::adapters::update::UpdateDriver::disabled());
+            super::adapters::update::UpdateDriver::disabled(), super::adapters::calendar::CalendarDriver::disabled());
         retained.metadata_alt_host = |request, _| request.answer(None);
         retained.card_motion_policy = super::card_motion_policy::Capture::neutral();
         // Keep the test SessionMachine unseated; Search's initial household input, like
@@ -1054,7 +1055,8 @@ impl BridgeRetained {
         consent_adapter: super::adapters::consent::ConsentAdapter,
         store_runner: super::adapters::stores::StoreRunner,
         companion: super::adapters::companion::CompanionOwner,
-        update: super::adapters::update::UpdateDriver) -> (super::runtime_owners::RuntimeOwners, Self) {
+        update: super::adapters::update::UpdateDriver,
+        calendar: super::adapters::calendar::CalendarDriver) -> (super::runtime_owners::RuntimeOwners, Self) {
         let stores = plx_data::stores::Stores::default();
         let mut directory = plx_data::stores::browse::DirectorySnapshot::default();
         let browse = stores.capture_browse(&mut directory, &plx_data::browse::BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
@@ -1070,7 +1072,7 @@ impl BridgeRetained {
             hubs: stores.hubs.snapshot(), listing: browse.listing,
             directory: browse.directory, section_hubs: browse.section_hubs,
             search: Default::default(),
-        }, stores, true, companion, update);
+        }, stores, true, companion, update, calendar);
         super::adapters::stores::refill_client_keys(&mut retained.client_keys);
         retained.search = runtime.bridge(&mut retained).capture_search_publication();
         (runtime, retained)
@@ -1127,7 +1129,7 @@ impl BridgeRetained {
             session_adapter, consent,
             consent_adapter, super::adapters::stores::StoreRunner::held(), reads, Default::default(), true,
             super::adapters::companion::CompanionOwner::disabled(),
-            super::adapters::update::UpdateDriver::disabled());
+            super::adapters::update::UpdateDriver::disabled(), super::adapters::calendar::CalendarDriver::disabled());
         retained.metadata_alt_host = |request, _| request.answer(None);
         retained.card_motion_policy = super::card_motion_policy::Capture::neutral();
         (runtime, retained)
@@ -1140,9 +1142,10 @@ impl BridgeRetained {
         store_runner: super::adapters::stores::StoreRunner,
         reads: StorePublications, stores: plx_data::stores::Stores, live_screen_inputs: bool,
         companion: super::adapters::companion::CompanionOwner,
-        update: super::adapters::update::UpdateDriver) -> (super::runtime_owners::RuntimeOwners, Self) {
+        update: super::adapters::update::UpdateDriver,
+        calendar: super::adapters::calendar::CalendarDriver) -> (super::runtime_owners::RuntimeOwners, Self) {
         let mut runtime = super::runtime_owners::RuntimeOwners::new(
-            init, session_adapter, consent, consent_adapter, stores, store_runner, companion, update);
+            init, session_adapter, consent, consent_adapter, stores, store_runner, companion, update, calendar);
         let mut retained = Self {
             session_cache_generation: plx_plex::plex::session::visible_generation(),
             plex_visual_inputs: Default::default(),
@@ -1915,6 +1918,48 @@ impl Bridge<'_> {
             self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
         }
         dot_changed || inputs_changed
+    }
+
+    /// One look at the calendar: what has landed, and whether the schedule or the libraries are due.
+    /// Answers whether the screens have something new to draw.
+    pub(crate) fn calendar_pump(&mut self, now_ms: u32, open: bool, main_ui: bool, playing: bool) -> bool {
+        if !self.retained.live_screen_inputs || !self.calendar.due(now_ms) { return false; }
+        let Some(wall) = self.retained.wall() else { return false };
+        if open { self.watchlist_open_if_idle(); }
+        let list = self.stores.watchlist.view();
+        let mut wished: Vec<_> = list.shows().map(|row| plx_data::calendar::Wished {
+            guid: row.guid.clone(), hex: row.hex, title: row.title.clone(), year: row.year.unwrap_or(0),
+            thumb: row.thumb.clone(),
+        }).collect();
+        wished.sort_by(|a, b| a.guid.cmp(&b.guid));
+        let who = super::adapters::calendar::Household {
+            profile: self.retained.screen_inputs.profile.generation,
+            servers: self.retained.client_keys.iter().map(|(sid, _)| sid).collect(),
+            wished,
+            art_server: list.art_server().unwrap_or(plx_plex::plex::ServerId::UNSET),
+        };
+        self.calendar.look(&super::adapters::calendar::Now {
+            ms: now_ms, unix_s: wall.unix_ms.div_euclid(1_000), utc_offset_s: wall.utc_offset_s, open, main_ui, playing,
+        }, who);
+        self.publish_calendar()
+    }
+
+    fn publish_calendar(&mut self) -> bool {
+        let view = self.calendar.view();
+        if !self.retained.live_screen_inputs || self.retained.screen_inputs.calendar == *view { return false; }
+        self.retained.screen_inputs.calendar = std::sync::Arc::clone(view);
+        self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn calendar_set_scope(&mut self, scope: plx_data::calendar::Scope) {
+        self.calendar.set_scope(scope);
+        self.publish_calendar();
+    }
+
+    pub(crate) fn calendar_erased(&mut self) {
+        self.calendar.erased();
+        self.publish_calendar();
     }
 
     pub(crate) fn update_pump(&mut self, now_ms: u32, main_ui: bool, playing: bool) {
@@ -4019,7 +4064,12 @@ impl plx_ui::screen::Mounter<AppHost> for ExtensionMounter<'_> {
         cx: &Cx<'_, AppHost>,
         fx: &mut Effects<'_, AppHost>,
     ) -> Box<dyn plx_ui::screen::Screen<AppHost>> {
-        if let AppArg::Extension(kind) = arg {
+        // The calendar is this app's own page, mounted with the others below.
+        let extension = match arg {
+            AppArg::Extension(kind) if *kind != plx_screens::calendar::KIND => Some(kind),
+            _ => None,
+        };
+        if let Some(kind) = extension {
             let entry = match cx.owner {
                 plx_machine::machine::InputOwner::Entry(e) => e,
                 _ => EntryId(0),
@@ -6243,6 +6293,7 @@ pub(crate) fn nav_tab(
                     Pill::Home => HomeTab::Home,
                     Pill::Search => HomeTab::Search,
                     Pill::Watchlist => HomeTab::Watchlist,
+                    Pill::Calendar => HomeTab::Calendar,
                     Pill::LiveTv => HomeTab::LiveTv,
                     Pill::Section(plx_data::browse::SecKind::Movie) => HomeTab::Movies,
                     Pill::Section(plx_data::browse::SecKind::Show) => HomeTab::Shows,
@@ -6287,6 +6338,17 @@ pub(crate) fn nav_tab(
         }
         HomeTab::Search => AppArg::Search,
         HomeTab::Watchlist => AppArg::Watchlist,
+        // A page over the one the button was pressed on, not a peer of it: BACK returns there.
+        HomeTab::Calendar => {
+            let arg = AppArg::Extension(plx_screens::calendar::KIND);
+            if d.top_arg() != Some(&arg) {
+                match ret {
+                    Some(ret) => nav_push_with_return(d, arg, ret),
+                    None => nav_push(d, arg),
+                }
+            }
+            return;
+        }
         HomeTab::LiveTv => AppArg::LiveTv,
     };
     nav_peer(d, arg, ret);

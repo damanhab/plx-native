@@ -1527,6 +1527,7 @@ impl LiveTvScreen {
             TAB_KEY_SHOWS => Some(Some(HomeReq::Tab(HomeTab::Shows))),
             TAB_KEY_SEARCH => Some(Some(HomeReq::Tab(HomeTab::Search))),
             TAB_KEY_WATCHLIST => Some(Some(HomeReq::Tab(HomeTab::Watchlist))),
+            plx_ui::widgets::TAB_KEY_CALENDAR => Some(Some(HomeReq::Tab(HomeTab::Calendar))),
             TAB_KEY_CHIP => Some(Some(HomeReq::Account)),
             TAB_KEY_LIVETV => Some(None),
             _ => None,

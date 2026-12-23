@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Kalender",
+  "calendar.page.copy": "Uitzenddata van TVmaze.com",
+  "calendar.scope.mine": "Mijn series",
+  "calendar.scope.all": "Alle series",
+  "calendar.day.today": "Vandaag",
+  "calendar.day.tomorrow": "Morgen",
+  "calendar.day.header": "{weekday} {date}",
+  "calendar.weekday.mon": "maandag",
+  "calendar.weekday.tue": "dinsdag",
+  "calendar.weekday.wed": "woensdag",
+  "calendar.weekday.thu": "donderdag",
+  "calendar.weekday.fri": "vrijdag",
+  "calendar.weekday.sat": "zaterdag",
+  "calendar.weekday.sun": "zondag",
+  "calendar.row.batch": "S{season}, A{first}–{last}",
+  "calendar.row.on_plex": "Op Plex",
+  "calendar.state.loading": "Programma ophalen…",
+  "calendar.state.failed": "Het programma kon niet worden geladen",
+  "calendar.empty.mine": "Geen nieuwe afleveringen in de komende 30 dagen",
+  "calendar.empty.all": "Geen nieuwe afleveringen in de komende 30 dagen",
+  "calendar.show.next": "Volgende aflevering: {day}"
+}

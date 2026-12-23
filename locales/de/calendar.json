@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Kalender",
+  "calendar.page.copy": "Sendetermine von TVmaze.com",
+  "calendar.scope.mine": "Meine Serien",
+  "calendar.scope.all": "Alle Serien",
+  "calendar.day.today": "Heute",
+  "calendar.day.tomorrow": "Morgen",
+  "calendar.day.header": "{weekday}, {date}",
+  "calendar.weekday.mon": "Montag",
+  "calendar.weekday.tue": "Dienstag",
+  "calendar.weekday.wed": "Mittwoch",
+  "calendar.weekday.thu": "Donnerstag",
+  "calendar.weekday.fri": "Freitag",
+  "calendar.weekday.sat": "Samstag",
+  "calendar.weekday.sun": "Sonntag",
+  "calendar.row.batch": "S{season}, E{first}–{last}",
+  "calendar.row.on_plex": "Auf Plex",
+  "calendar.state.loading": "Programm wird geladen …",
+  "calendar.state.failed": "Das Programm konnte nicht geladen werden",
+  "calendar.empty.mine": "Keine neuen Folgen in den nächsten 30 Tagen",
+  "calendar.empty.all": "Keine neuen Folgen in den nächsten 30 Tagen",
+  "calendar.show.next": "Nächste Folge: {day}"
+}

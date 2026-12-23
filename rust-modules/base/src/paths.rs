@@ -942,6 +942,12 @@ pub fn update_check_dirs() -> Vec<PathBuf> {
     install_dir_candidates(ENV_STEERABLE, app_id(), "update", in_runtime_dir("update"))
 }
 
+/// Where the calendar's copy of the public schedule lives, best first: the same install-scoped ladder
+/// as [`update_check_dirs`], keyed by `"calendar"`.
+pub fn calendar_dirs() -> Vec<PathBuf> {
+    install_dir_candidates(ENV_STEERABLE, app_id(), "calendar", in_runtime_dir("calendar"))
+}
+
 /// Install-scoped storage candidate ladder for `kind` (`"huds"`, `"update"`), parameterised on
 /// build kind, install id, and runtime-root directory so tests pin both build kinds and flavours
 /// in one build.

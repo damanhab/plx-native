@@ -2285,6 +2285,7 @@ impl HomeScreen {
             STRIP_SHOWS_ELEM => HomeReq::Tab(HomeTab::Shows),
             STRIP_SEARCH_ELEM => HomeReq::Tab(HomeTab::Search),
             STRIP_WATCHLIST_ELEM => HomeReq::Tab(HomeTab::Watchlist),
+            plx_ui::widgets::TAB_KEY_CALENDAR => HomeReq::Tab(HomeTab::Calendar),
             STRIP_LIVETV_ELEM => HomeReq::Tab(HomeTab::LiveTv),
             STRIP_ACCOUNT_ELEM => HomeReq::Account,
             _ => return None,
@@ -2365,6 +2366,7 @@ impl HomeScreen {
                     HomeTab::Shows => STRIP_SHOWS_ELEM,
                     HomeTab::Search => STRIP_SEARCH_ELEM,
                     HomeTab::Watchlist => STRIP_WATCHLIST_ELEM,
+                    HomeTab::Calendar => plx_ui::widgets::TAB_KEY_CALENDAR,
                     HomeTab::LiveTv => STRIP_LIVETV_ELEM,
                 };
                 self.strip_chosen = true;

@@ -1,0 +1,23 @@
+{
+  "calendar.page.title": "Naptár",
+  "calendar.page.copy": "Vetítési dátumok: TVmaze.com",
+  "calendar.scope.mine": "Saját sorozatok",
+  "calendar.scope.all": "Összes sorozat",
+  "calendar.day.today": "Ma",
+  "calendar.day.tomorrow": "Holnap",
+  "calendar.day.header": "{date}, {weekday}",
+  "calendar.weekday.mon": "hétfő",
+  "calendar.weekday.tue": "kedd",
+  "calendar.weekday.wed": "szerda",
+  "calendar.weekday.thu": "csütörtök",
+  "calendar.weekday.fri": "péntek",
+  "calendar.weekday.sat": "szombat",
+  "calendar.weekday.sun": "vasárnap",
+  "calendar.row.batch": "É{season}, E{first}–{last}",
+  "calendar.row.on_plex": "A Plexen",
+  "calendar.state.loading": "Műsorrend lekérése…",
+  "calendar.state.failed": "A műsorrendet nem sikerült betölteni",
+  "calendar.empty.mine": "Nincs új epizód a következő 30 napban",
+  "calendar.empty.all": "Nincs új epizód a következő 30 napban",
+  "calendar.show.next": "Következő epizód: {day}"
+}
